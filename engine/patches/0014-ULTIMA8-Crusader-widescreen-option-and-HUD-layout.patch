@@ -1,0 +1,115 @@
+From 21941595d6d0938b477b03d5ec2d318f20f79443 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 19:42:45 +1100
+Subject: [PATCH 14/32] ULTIMA8: Crusader widescreen option and HUD layout
+
+- New 'Widescreen' game option (used by the Crusader launcher to set the
+  logical width from the monitor's aspect ratio; height stays 480).
+- Status bar boxes spread across the full screen width on wide screens.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/detection.h                    |  1 +
+ engines/ultima/detection_tables.h             |  2 +-
+ engines/ultima/metaengine.cpp                 | 11 ++++++++++
+ .../ultima/ultima8/gumps/cru_status_gump.cpp  | 22 ++++++++++++++-----
+ 4 files changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/engines/ultima/detection.h b/engines/ultima/detection.h
+index ef49c701..49e65756 100644
+--- a/engines/ultima/detection.h
++++ b/engines/ultima/detection.h
+@@ -83,6 +83,7 @@ struct UltimaGameDescription {
+ #define GAMEOPTION_ALWAYS_CHRISTMAS     GUIO_GAMEOPTIONS11
+ #define GAMEOPTION_FLUID_MOVEMENT       GUIO_GAMEOPTIONS12
+ #define GAMEOPTION_SMOOTH_MOTION        GUIO_GAMEOPTIONS13
++#define GAMEOPTION_WIDESCREEN           GUIO_GAMEOPTIONS14
+ 
+ } // End of namespace Ultima
+ 
+diff --git a/engines/ultima/detection_tables.h b/engines/ultima/detection_tables.h
+index 9168b920..711ae4b6 100644
+--- a/engines/ultima/detection_tables.h
++++ b/engines/ultima/detection_tables.h
+@@ -27,7 +27,7 @@ namespace Ultima {
+ #define GUI_OPTIONS_ULTIMA6	GUIO0()
+ #define GUI_OPTIONS_ULTIMA8	GUIO9(GAMEOPTION_ORIGINAL_SAVELOAD, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_FOOTSTEP_SOUNDS, GAMEOPTION_JUMP_TO_MOUSE, GAMEOPTION_FONT_REPLACEMENT, GAMEOPTION_FONT_ANTIALIASING)
+ #define GUI_OPTIONS_REMORSE	GUIO7(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER, GAMEOPTION_FLUID_MOVEMENT)
+-#define GUI_OPTIONS_REGRET	GUIO9(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER, GAMEOPTION_ALWAYS_CHRISTMAS, GAMEOPTION_FLUID_MOVEMENT, GAMEOPTION_SMOOTH_MOTION)
++#define GUI_OPTIONS_REGRET	GUIO10(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER, GAMEOPTION_ALWAYS_CHRISTMAS, GAMEOPTION_FLUID_MOVEMENT, GAMEOPTION_SMOOTH_MOTION, GAMEOPTION_WIDESCREEN)
+ #define GUI_OPTIONS_REGRET_DEMO	GUIO6(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER)
+ #define GUI_OPTIONS_MARTIAN_DREAMS GUIO0()
+ #define GUI_OPTIONS_SAVAGE_EMPIRE  GUIO0()
+diff --git a/engines/ultima/metaengine.cpp b/engines/ultima/metaengine.cpp
+index 84f86f11..aaffdcbe 100644
+--- a/engines/ultima/metaengine.cpp
++++ b/engines/ultima/metaengine.cpp
+@@ -194,6 +194,17 @@ static const ADExtraGuiOptionsMap optionsList[] = {
+ 			0
+ 		}
+ 	},
++	{
++		GAMEOPTION_WIDESCREEN,
++		{
++			_s("Widescreen"),
++			_s("Show a wider view of the game to fill widescreen displays (takes effect the next time the game starts)."),
++			"widescreen",
++			true,
++			0,
++			0
++		}
++	},
+ 	AD_EXTRA_GUI_OPTIONS_TERMINATOR
+ };
+ 
+diff --git a/engines/ultima/ultima8/gumps/cru_status_gump.cpp b/engines/ultima/ultima8/gumps/cru_status_gump.cpp
+index a2fa4b6b..c751329c 100644
+--- a/engines/ultima/ultima8/gumps/cru_status_gump.cpp
++++ b/engines/ultima/ultima8/gumps/cru_status_gump.cpp
+@@ -27,6 +27,7 @@
+ #include "ultima/ultima8/gumps/cru_energy_gump.h"
+ 
+ #include "ultima/ultima8/games/game_data.h"
++#include "ultima/ultima8/ultima8.h"
+ #include "ultima/ultima8/gfx/gump_shape_archive.h"
+ #include "ultima/ultima8/gfx/shape.h"
+ #include "ultima/ultima8/gfx/shape_frame.h"
+@@ -80,19 +81,30 @@ void CruStatusGump::createStatusItems() {
+ 	int w = frameShape->getFrame(0)->_width;
+ 	int h = frameShape->getFrame(0)->_height;
+ 
++	// On screens wider than the original 640, spread the boxes across the
++	// full width (same margins), as the original layout fills its screen.
++	int gap = PX_GAP;
++	const Gump *desktop = Ultima8Engine::get_instance()->getDesktopGump();
++	if (desktop) {
++		const int screenw = desktop->getDims().width();
++		const int widegap = (screenw - 2 * PX_FROM_LEFT - w * 5) / 4;
++		if (widegap > gap)
++			gap = widegap;
++	}
++
+ 	int xoff = 0;
+ 	Gump *weaponGump = new CruWeaponGump(frameShape, xoff);
+ 	weaponGump->InitGump(this);
+-	Gump *ammoGump = new CruAmmoGump(frameShape, xoff + w + PX_GAP);
++	Gump *ammoGump = new CruAmmoGump(frameShape, xoff + w + gap);
+ 	ammoGump->InitGump(this);
+-	Gump *inventoryGump = new CruInventoryGump(frameShape, xoff + (w + PX_GAP) * 2);
++	Gump *inventoryGump = new CruInventoryGump(frameShape, xoff + (w + gap) * 2);
+ 	inventoryGump->InitGump(this);
+-	Gump *health = new CruHealthGump(frameShape, xoff + (w + PX_GAP) * 3);
++	Gump *health = new CruHealthGump(frameShape, xoff + (w + gap) * 3);
+ 	health->InitGump(this);
+-	Gump *energyGump = new CruEnergyGump(frameShape, xoff + (w + PX_GAP) * 4);
++	Gump *energyGump = new CruEnergyGump(frameShape, xoff + (w + gap) * 4);
+ 	energyGump->InitGump(this);
+ 
+-	_dims.setWidth(w * 5 + PX_GAP * 4);
++	_dims.setWidth(w * 5 + gap * 4);
+ 	_dims.setHeight(h);
+ 	setRelativePosition(BOTTOM_LEFT, PX_FROM_LEFT, -PX_FROM_BOTTOM);
+ }
+-- 
+2.55.0.windows.5
+

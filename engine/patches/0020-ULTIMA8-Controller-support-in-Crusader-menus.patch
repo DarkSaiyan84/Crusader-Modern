@@ -1,0 +1,463 @@
+From 4d51859c03b08dfdb5bbe552007c7e6a7564de9b Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 20:43:57 +1100
+Subject: [PATCH 20/32] ULTIMA8: Controller support in Crusader menus
+
+D-pad and A/B drive the menus and the new screens, A clicks in other
+menus (keypads, shops), Start opens the menu in modern mode, and button
+hints follow the input device. Also fixes weasel_gump.h sharing the
+menu gump's include guard.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ultima/ultima8/gumps/cru_keys_gump.cpp    |  3 +-
+ .../ultima/ultima8/gumps/cru_menu_gump.cpp    | 25 ++++-
+ engines/ultima/ultima8/gumps/cru_menu_gump.h  |  4 +
+ .../ultima/ultima8/gumps/cru_options_gump.cpp |  6 +-
+ .../ultima/ultima8/gumps/cru_save_gump.cpp    | 41 +++++---
+ engines/ultima/ultima8/gumps/cru_save_gump.h  |  1 +
+ engines/ultima/ultima8/gumps/quit_gump.cpp    |  4 +
+ engines/ultima/ultima8/gumps/weasel_gump.h    |  4 +-
+ engines/ultima/ultima8/metaengine.cpp         |  1 +
+ engines/ultima/ultima8/misc/autotest.cpp      | 36 +++++++
+ engines/ultima/ultima8/ultima8.cpp            | 99 ++++++++++++++++++-
+ engines/ultima/ultima8/ultima8.h              |  8 ++
+ 12 files changed, 209 insertions(+), 23 deletions(-)
+
+diff --git a/engines/ultima/ultima8/gumps/cru_keys_gump.cpp b/engines/ultima/ultima8/gumps/cru_keys_gump.cpp
+index d00f104a..1ad826ab 100644
+--- a/engines/ultima/ultima8/gumps/cru_keys_gump.cpp
++++ b/engines/ultima/ultima8/gumps/cru_keys_gump.cpp
+@@ -201,7 +201,8 @@ void CruKeysGump::PaintThis(RenderSurface *surf, int32 lerp_factor, bool scaled)
+ 	}
+ 
+ 	const char *hint = _capturing >= 0 ? "PRESS THE NEW KEY OR BUTTON  -  ESC TO CANCEL"
+-					 : "ENTER TO CHANGE  -  DELETE TO CLEAR";
++		: Ultima8Engine::get_instance()->isControllerActive() ? "A CHANGE  -  X CLEAR  -  B BACK"
++		: "ENTER TO CHANGE  -  DELETE TO CLEAR";
+ 	drawText(surf, FONT_TEXT, _message.empty() ? Common::String(hint) : _message,
+ 			 MARGIN, NAV_Y - 30, 0, Font::TEXT_LEFT, _message.empty() ? COL_DIM : 0);
+ 
+diff --git a/engines/ultima/ultima8/gumps/cru_menu_gump.cpp b/engines/ultima/ultima8/gumps/cru_menu_gump.cpp
+index 25ae3447..492b895e 100644
+--- a/engines/ultima/ultima8/gumps/cru_menu_gump.cpp
++++ b/engines/ultima/ultima8/gumps/cru_menu_gump.cpp
+@@ -48,7 +48,7 @@ static const int MENU_MUSIC_REMORSE = 20;
+ static const int MENU_MUSIC_REGRET = 18;
+ 
+ CruMenuGump::CruMenuGump()
+-	: ModalGump(0, 0, 640, 480, 0, FLAG_DONT_SAVE) {
++	: ModalGump(0, 0, 640, 480, 0, FLAG_DONT_SAVE), _focusEntry(0) {
+ 
+ 	Mouse *mouse = Mouse::get_instance();
+ 	mouse->pushMouseCursor(Mouse::MOUSE_HAND);
+@@ -181,11 +181,34 @@ bool CruMenuGump::OnKeyDown(int key, int mod) {
+ 			Close(); // don't allow closing if dead/game over
+ 	} else if (key >= Common::KEYCODE_1 && key <= Common::KEYCODE_6) {
+ 		selectEntry(key - Common::KEYCODE_1 + 1);
++	} else if (key == Common::KEYCODE_DOWN || key == Common::KEYCODE_RIGHT) {
++		focusEntry(_focusEntry % NUM_MENU_ENTRIES + 1);
++	} else if (key == Common::KEYCODE_UP || key == Common::KEYCODE_LEFT) {
++		focusEntry(_focusEntry <= 1 ? NUM_MENU_ENTRIES : _focusEntry - 1);
++	} else if ((key == Common::KEYCODE_RETURN || key == Common::KEYCODE_KP_ENTER) && _focusEntry) {
++		selectEntry(_focusEntry);
+ 	}
+ 
+ 	return true;
+ }
+ 
++void CruMenuGump::focusEntry(int entry) {
++	// Move the pointer onto the entry: its button lights up as if hovered.
++	for (Gump *g : _children) {
++		ButtonWidget *button = dynamic_cast<ButtonWidget *>(g);
++		if (!button || button->GetIndex() != entry)
++			continue;
++		const Common::Rect32 &dims = button->getDims();
++		int32 x = dims.left + dims.width() / 2, y = dims.top + dims.height() / 2;
++		button->GumpToScreenSpace(x, y);
++		Mouse::get_instance()->setMouseCoords(x, y);
++		const int scale = Ultima8Engine::get_instance()->getRenderScale();
++		g_system->warpMouse(x * scale, y * scale);
++		_focusEntry = entry;
++		return;
++	}
++}
++
+ void CruMenuGump::ChildNotify(Gump *child, uint32 message) {
+ 	ButtonWidget *buttonWidget = dynamic_cast<ButtonWidget *>(child);
+ 	if (buttonWidget && message == ButtonWidget::BUTTON_CLICK) {
+diff --git a/engines/ultima/ultima8/gumps/cru_menu_gump.h b/engines/ultima/ultima8/gumps/cru_menu_gump.h
+index 66418ea0..c22eb849 100644
+--- a/engines/ultima/ultima8/gumps/cru_menu_gump.h
++++ b/engines/ultima/ultima8/gumps/cru_menu_gump.h
+@@ -52,6 +52,10 @@ public:
+ protected:
+ 
+ 	virtual void selectEntry(int entry);
++
++	//! Keyboard / controller focus: entry 1-6, 0 for none
++	int _focusEntry;
++	void focusEntry(int entry);
+ };
+ 
+ } // End of namespace Ultima8
+diff --git a/engines/ultima/ultima8/gumps/cru_options_gump.cpp b/engines/ultima/ultima8/gumps/cru_options_gump.cpp
+index 166fb8f2..d8432462 100644
+--- a/engines/ultima/ultima8/gumps/cru_options_gump.cpp
++++ b/engines/ultima/ultima8/gumps/cru_options_gump.cpp
+@@ -147,10 +147,10 @@ void CruOptionsGump::PaintThis(RenderSurface *surf, int32 lerp_factor, bool scal
+ 
+ 	const int footY = PANEL_H - 34;
+ 	surf->drawLine32(COL_FRAME_DIM, LIST_X, footY - 10, PANEL_W - 24, footY - 10);
+-	drawText(surf, FONT_TEXT, _restartNeeded ? "* CHANGES APPLY NEXT TIME THE GAME STARTS"
+-						: "* APPLIES NEXT TIME THE GAME STARTS", LIST_X, footY, 0, Font::TEXT_LEFT,
++	drawText(surf, FONT_TEXT, "* APPLIES WHEN THE GAME RESTARTS", LIST_X, footY, 0, Font::TEXT_LEFT,
+ 			 _restartNeeded ? 0 : COL_DIM);
+-	drawText(surf, FONT_TEXT, "ARROWS OR CLICK TO CHANGE", PANEL_W - 24 - 260, footY, 260,
++	drawText(surf, FONT_TEXT, Ultima8Engine::get_instance()->isControllerActive()
++			 ? "D-PAD CHANGE  A SELECT  B BACK" : "ARROWS OR CLICK TO CHANGE", PANEL_W - 24 - 260, footY, 260,
+ 			 Font::TEXT_RIGHT, COL_DIM);
+ }
+ 
+diff --git a/engines/ultima/ultima8/gumps/cru_save_gump.cpp b/engines/ultima/ultima8/gumps/cru_save_gump.cpp
+index 1217330f..8106130b 100644
+--- a/engines/ultima/ultima8/gumps/cru_save_gump.cpp
++++ b/engines/ultima/ultima8/gumps/cru_save_gump.cpp
+@@ -198,7 +198,9 @@ void CruSaveGump::PaintThis(RenderSurface *surf, int32 lerp_factor, bool scaled)
+ 	surf->frameRect32(COL_FRAME_DIM, thumbRect);
+ 
+ 	const char *hint = _editor ? "TYPE A NAME  -  ENTER TO SAVE  -  ESC TO CANCEL"
+-					 : (_save ? "CLICK A SLOT TO SAVE" : "CLICK A SAVE TO LOAD");
++		: Ultima8Engine::get_instance()->isControllerActive()
++			? (_save ? "A SAVE  -  B BACK  -  LB RB PAGE" : "A LOAD  -  B BACK  -  LB RB PAGE")
++			: (_save ? "CLICK A SLOT TO SAVE" : "CLICK A SAVE TO LOAD");
+ 	drawText(surf, FONT_TEXT, hint, INFO_X, NAV_Y - 54, THUMB_W, Font::TEXT_LEFT, COL_DIM);
+ 
+ 	// Navigation
+@@ -278,6 +280,11 @@ void CruSaveGump::activate(int row) {
+ 	if (_save) {
+ 		if (slot == 0)
+ 			return; // reserved for autosaves
++		if (engine->isControllerActive()) {
++			// No keyboard to type a name: keep the old one, or number it.
++			saveNow(_slots[row].used ? _slots[row].description : Common::String::format("SAVE %02d", slot));
++			return;
++		}
+ 		startEdit(row);
+ 		return;
+ 	}
+@@ -308,6 +315,23 @@ void CruSaveGump::stopEdit() {
+ 	_editor = nullptr;
+ }
+ 
++void CruSaveGump::saveNow(const Common::String &name) {
++	const int slot = slotFor(_selected);
++	Ultima8Engine *engine = Ultima8Engine::get_instance();
++	// Close first, and hide the menu, so the save thumbnail shows the game.
++	Close(); // 'this' is gone after the next frame, don't use it below
++	Gump *menu = engine->getDesktopGump()->FindGump<CruMenuGump>();
++	if (menu)
++		menu->HideGump();
++	Common::Error err = engine->saveGameState(slot, name);
++	if (menu)
++		menu->UnhideGump();
++	if (err.getCode() != Common::kNoError) {
++		GUI::MessageDialog errorDialog(err.getDesc());
++		errorDialog.runModal();
++	}
++}
++
+ void CruSaveGump::ChildNotify(Gump *child, uint32 message) {
+ 	if (child != _editor)
+ 		return;
+@@ -317,20 +341,7 @@ void CruSaveGump::ChildNotify(Gump *child, uint32 message) {
+ 		name.trim();
+ 		if (name.empty())
+ 			return;
+-		const int slot = slotFor(_selected);
+-		Ultima8Engine *engine = Ultima8Engine::get_instance();
+-		// Close first, and hide the menu, so the save thumbnail shows the game.
+-		Close(); // 'this' is gone after the next frame, don't use it below
+-		Gump *menu = engine->getDesktopGump()->FindGump<CruMenuGump>();
+-		if (menu)
+-			menu->HideGump();
+-		Common::Error err = engine->saveGameState(slot, name);
+-		if (menu)
+-			menu->UnhideGump();
+-		if (err.getCode() != Common::kNoError) {
+-			GUI::MessageDialog errorDialog(err.getDesc());
+-			errorDialog.runModal();
+-		}
++		saveNow(name); // closes us
+ 	} else if (message == EditWidget::EDIT_ESCAPE) {
+ 		stopEdit();
+ 	}
+diff --git a/engines/ultima/ultima8/gumps/cru_save_gump.h b/engines/ultima/ultima8/gumps/cru_save_gump.h
+index b07d4872..dc81353f 100644
+--- a/engines/ultima/ultima8/gumps/cru_save_gump.h
++++ b/engines/ultima/ultima8/gumps/cru_save_gump.h
+@@ -88,6 +88,7 @@ private:
+ 	void activate(int row);
+ 	void startEdit(int row);
+ 	void stopEdit();
++	void saveNow(const Common::String &name);
+ 	void changePage(int delta);
+ };
+ 
+diff --git a/engines/ultima/ultima8/gumps/quit_gump.cpp b/engines/ultima/ultima8/gumps/quit_gump.cpp
+index 0b58e0c9..274a3c65 100644
+--- a/engines/ultima/ultima8/gumps/quit_gump.cpp
++++ b/engines/ultima/ultima8/gumps/quit_gump.cpp
+@@ -156,6 +156,10 @@ bool QuitGump::OnKeyDown(int key, int mod) {
+ 		Close();
+ 	}
+ 	break;
++	case Common::KEYCODE_RETURN:
++	case Common::KEYCODE_KP_ENTER:
++		Ultima8Engine::get_instance()->quitGame();
++		break;
+ 	default:
+ 		break;
+ 	}
+diff --git a/engines/ultima/ultima8/gumps/weasel_gump.h b/engines/ultima/ultima8/gumps/weasel_gump.h
+index 8d9c3d15..b025219f 100644
+--- a/engines/ultima/ultima8/gumps/weasel_gump.h
++++ b/engines/ultima/ultima8/gumps/weasel_gump.h
+@@ -19,8 +19,8 @@
+  *
+  */
+ 
+-#ifndef ULTIMA8_GUMPS_REMORSEMENUGUMP_H
+-#define ULTIMA8_GUMPS_REMORSEMENUGUMP_H
++#ifndef ULTIMA8_GUMPS_WEASELGUMP_H
++#define ULTIMA8_GUMPS_WEASELGUMP_H
+ 
+ #include "ultima/ultima8/gumps/modal_gump.h"
+ #include "ultima/ultima8/misc/classtype.h"
+diff --git a/engines/ultima/ultima8/metaengine.cpp b/engines/ultima/ultima8/metaengine.cpp
+index d8e99bc1..87ca9f84 100644
+--- a/engines/ultima/ultima8/metaengine.cpp
++++ b/engines/ultima/ultima8/metaengine.cpp
+@@ -143,6 +143,7 @@ static const struct {
+ 	{ "MOVE_RIGHT", { "d", "RIGHT", "JOY_RIGHT", "JOY_LEFT_STICK_X+" } },
+ 	{ "MOVE_RUN", { "LSHIFT", "JOY_LEFT_TRIGGER", nullptr, nullptr } },
+ 	{ "ATTACK", { "SPACE", "KP0", "JOY_RIGHT_TRIGGER", nullptr } },
++	{ "MENU", { "ESCAPE", "JOY_Y", "JOY_START", nullptr } },
+ 	{ "NEXT_WEAPON", { "q", "KP_MULTIPLY", nullptr, nullptr } },
+ 	{ "SELECT_ITEM", { "f", "KP_PLUS", nullptr, nullptr } },
+ 	{ nullptr, { nullptr, nullptr, nullptr, nullptr } }
+diff --git a/engines/ultima/ultima8/misc/autotest.cpp b/engines/ultima/ultima8/misc/autotest.cpp
+index 229b1add..0d1ba144 100644
+--- a/engines/ultima/ultima8/misc/autotest.cpp
++++ b/engines/ultima/ultima8/misc/autotest.cpp
+@@ -197,6 +197,42 @@ void AutoTest::execute(const Common::String &line) {
+ 			const char lower = (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+ 			pushKey(static_cast<Common::KeyCode>(lower), c);
+ 		}
++	} else if (cmd == "pad") {
++		// Press and release a controller button.
++		static const struct {
++			const char *name;
++			Common::JoystickButton button;
++		} PAD_BUTTONS[] = {
++			{ "A", Common::JOYSTICK_BUTTON_A }, { "B", Common::JOYSTICK_BUTTON_B },
++			{ "X", Common::JOYSTICK_BUTTON_X }, { "Y", Common::JOYSTICK_BUTTON_Y },
++			{ "START", Common::JOYSTICK_BUTTON_START }, { "UP", Common::JOYSTICK_BUTTON_DPAD_UP },
++			{ "DOWN", Common::JOYSTICK_BUTTON_DPAD_DOWN }, { "LEFT", Common::JOYSTICK_BUTTON_DPAD_LEFT },
++			{ "RIGHT", Common::JOYSTICK_BUTTON_DPAD_RIGHT }, { "LB", Common::JOYSTICK_BUTTON_LEFT_SHOULDER },
++			{ "RB", Common::JOYSTICK_BUTTON_RIGHT_SHOULDER },
++		};
++		const Common::String name = tok.nextToken();
++		for (const auto &b : PAD_BUTTONS) {
++			if (name == b.name) {
++				Common::Event ev;
++				ev.type = Common::EVENT_JOYBUTTON_DOWN;
++				ev.joystick.button = b.button;
++				g_system->getEventManager()->pushEvent(ev);
++				ev.type = Common::EVENT_JOYBUTTON_UP;
++				g_system->getEventManager()->pushEvent(ev);
++				return;
++			}
++		}
++		warning("autotest: unknown pad button %s", name.c_str());
++	} else if (cmd == "lstick") {
++		// Hold the left analog stick (-32768..32767 per axis).
++		Common::Event ev;
++		ev.type = Common::EVENT_JOYAXIS_MOTION;
++		ev.joystick.axis = Common::JOYSTICK_AXIS_LEFT_STICK_X;
++		ev.joystick.position = atoi(tok.nextToken().c_str());
++		g_system->getEventManager()->pushEvent(ev);
++		ev.joystick.axis = Common::JOYSTICK_AXIS_LEFT_STICK_Y;
++		ev.joystick.position = atoi(tok.nextToken().c_str());
++		g_system->getEventManager()->pushEvent(ev);
+ 	} else if (cmd == "rstick") {
+ 		// Simulate the right analog stick (-32768..32767 per axis).
+ 		Common::Event ev;
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index 06eee819..fa80331b 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -44,7 +44,16 @@
+ #include "ultima/ultima8/gfx/cycle_process.h"
+ #include "ultima/ultima8/gfx/fonts/font_manager.h"
+ #include "ultima/ultima8/gfx/render_surface.h"
++#include "ultima/ultima8/gumps/weasel_gump.h"
++#include "ultima/ultima8/gumps/cru_credits_gump.h"
++#include "ultima/ultima8/gumps/cru_demo_gump.h"
++#include "ultima/ultima8/gumps/cru_keys_gump.h"
++#include "ultima/ultima8/gumps/cru_menu_gump.h"
++#include "ultima/ultima8/gumps/cru_options_gump.h"
+ #include "ultima/ultima8/gumps/cru_save_gump.h"
++#include "ultima/ultima8/gumps/difficulty_gump.h"
++#include "ultima/ultima8/gumps/movie_gump.h"
++#include "ultima/ultima8/gumps/quit_gump.h"
+ #include "ultima/ultima8/gumps/game_map_gump.h"
+ #include "ultima/ultima8/gumps/inverter_gump.h"
+ #include "ultima/ultima8/gumps/menu_gump.h"
+@@ -134,7 +143,8 @@ Ultima8Engine::Ultima8Engine(OSystem *syst, const Ultima::UltimaGameDescription
+ 		_showTouching(false), _hackMoverEnabled(false), _timeOffset(0),
+ 		_hasCheated(false), _cheatsEnabled(false),
+ 		_fontOverride(false), _fontAntialiasing(false), _audioMixer(0), _inverterGump(nullptr),
+-		_lerpFactor(256), _inBetweenFrame(false), _crusaderTeleporting(false), _moveKeyFrame(0),
++		_lerpFactor(256), _controllerActive(false),
++		_inBetweenFrame(false), _crusaderTeleporting(false), _moveKeyFrame(0),
+ 		_highRes(false), _priorFrameCounterTime(0) {
+ 	_instance = this;
+ }
+@@ -886,6 +896,24 @@ void Ultima8Engine::handleEvent(const Common::Event &event) {
+ 	Common::Keymapper *const keymapper = _eventMan->getKeymapper();
+ 	keymapper->setEnabledKeymapType(modal ? Common::Keymap::kKeymapTypeGui : Common::Keymap::kKeymapTypeGame);
+ 
++	// Which device the player is using, for the on-screen button hints.
++	switch (event.type) {
++	case Common::EVENT_KEYDOWN:
++	case Common::EVENT_LBUTTONDOWN:
++	case Common::EVENT_RBUTTONDOWN:
++		_controllerActive = false;
++		break;
++	case Common::EVENT_JOYBUTTON_DOWN:
++		_controllerActive = true;
++		break;
++	case Common::EVENT_JOYAXIS_MOTION:
++		if (ABS(event.joystick.position) > Common::JOYAXIS_MAX / 2)
++			_controllerActive = true;
++		break;
++	default:
++		break;
++	}
++
+ 	switch (event.type) {
+ 	case Common::EVENT_KEYDOWN:
+ 		if (modal) {
+@@ -929,6 +957,14 @@ void Ultima8Engine::handleEvent(const Common::Event &event) {
+ 		break;
+ 	}
+ 
++	// Only seen while a menu is open: in game the buttons are mapped to actions.
++	case Common::EVENT_JOYBUTTON_DOWN:
++	case Common::EVENT_JOYBUTTON_UP:
++		if (modal)
++			handleMenuPadButton(modal, (Common::JoystickButton)event.joystick.button,
++								event.type == Common::EVENT_JOYBUTTON_DOWN);
++		break;
++
+ 	case Common::EVENT_LBUTTONDOWN:
+ 	case Common::EVENT_MBUTTONDOWN:
+ 	case Common::EVENT_RBUTTONDOWN: {
+@@ -975,6 +1011,67 @@ void Ultima8Engine::handleEvent(const Common::Event &event) {
+ 	}
+ }
+ 
++void Ultima8Engine::handleMenuPadButton(Gump *modal, Common::JoystickButton button, bool down) {
++	// Screens driven by keys: A selects. Movies and credits: A skips.
++	// Anything else (keypads, shops, terminals): A clicks at the pointer,
++	// which the left stick moves (ScummVM's virtual mouse).
++	const bool keyScreen = dynamic_cast<CruMenuGump *>(modal) || dynamic_cast<CruSaveGump *>(modal) ||
++		dynamic_cast<CruOptionsGump *>(modal) || dynamic_cast<CruKeysGump *>(modal) ||
++		dynamic_cast<QuitGump *>(modal) || dynamic_cast<DifficultyGump *>(modal);
++	const bool skipScreen = dynamic_cast<MovieGump *>(modal) || dynamic_cast<CruCreditsGump *>(modal) ||
++		dynamic_cast<CruDemoGump *>(modal);
++
++	if (button == Common::JOYSTICK_BUTTON_A && !keyScreen && !skipScreen) {
++		if (down)
++			_mouse->buttonDown(Mouse::BUTTON_LEFT);
++		else
++			_mouse->buttonUp(Mouse::BUTTON_LEFT);
++		return;
++	}
++	if (!down)
++		return;
++
++	Common::KeyCode key = Common::KEYCODE_INVALID;
++	switch (button) {
++	case Common::JOYSTICK_BUTTON_A:
++		key = skipScreen ? Common::KEYCODE_ESCAPE : Common::KEYCODE_RETURN;
++		break;
++	case Common::JOYSTICK_BUTTON_B:
++	case Common::JOYSTICK_BUTTON_BACK:
++	case Common::JOYSTICK_BUTTON_START:
++		key = Common::KEYCODE_ESCAPE;
++		break;
++	case Common::JOYSTICK_BUTTON_X:
++		key = Common::KEYCODE_DELETE;
++		break;
++	case Common::JOYSTICK_BUTTON_DPAD_UP:
++		key = Common::KEYCODE_UP;
++		break;
++	case Common::JOYSTICK_BUTTON_DPAD_DOWN:
++		key = Common::KEYCODE_DOWN;
++		break;
++	case Common::JOYSTICK_BUTTON_DPAD_LEFT:
++		key = Common::KEYCODE_LEFT;
++		break;
++	case Common::JOYSTICK_BUTTON_DPAD_RIGHT:
++		key = Common::KEYCODE_RIGHT;
++		break;
++	case Common::JOYSTICK_BUTTON_LEFT_SHOULDER:
++		key = Common::KEYCODE_PAGEUP;
++		break;
++	case Common::JOYSTICK_BUTTON_RIGHT_SHOULDER:
++		key = Common::KEYCODE_PAGEDOWN;
++		break;
++	default:
++		return;
++	}
++	modal->OnKeyDown(key, 0);
++	// The key handler may have closed the screen; look it up again.
++	Gump *still = _desktopGump->FindGump<ModalGump>();
++	if (still)
++		still->OnKeyUp(key);
++}
++
+ void Ultima8Engine::handleDelayedEvents() {
+ 	//uint32 now = g_system->getMillis();
+ 
+diff --git a/engines/ultima/ultima8/ultima8.h b/engines/ultima/ultima8/ultima8.h
+index c2af1fd2..8df2f9bc 100644
+--- a/engines/ultima/ultima8/ultima8.h
++++ b/engines/ultima/ultima8/ultima8.h
+@@ -106,6 +106,8 @@ private:
+ 	// Various dependency flags
+ 	// Timing stuff
+ 	int32 _lerpFactor;       //!< Interpolation factor for this frame (0-256)
++
++	bool _controllerActive;  //!< last input came from a controller
+ 	bool _inBetweenFrame;    //!< Set true if we are doing an inbetween frame
+ 	uint32 _priorFrameCounterTime;
+ 
+@@ -242,6 +244,12 @@ public:
+ 		return _avatarInStasis;
+ 	}
+ 	bool isAvatarControlled() const;
++
++	//! True when the player's last input was from a controller (for button hints)
++	bool isControllerActive() const {
++		return _controllerActive;
++	}
++	void handleMenuPadButton(Gump *modal, Common::JoystickButton button, bool down);
+ 	bool isShowEditorItems() const {
+ 		return _showEditorItems;
+ 	}
+-- 
+2.55.0.windows.5
+

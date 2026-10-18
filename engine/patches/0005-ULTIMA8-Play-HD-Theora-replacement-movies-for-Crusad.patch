@@ -1,0 +1,350 @@
+From 253fc2c5d190e5bc940d56b688ac9c3fefd44a39 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 17:10:58 +1100
+Subject: [PATCH 05/32] ULTIMA8: Play HD Theora replacement movies for Crusader
+
+When drawing at a render scale above 1, CruMovieViewer looks for
+flics_hd/<name>.ogv and AVIPlayer plays it (video and audio) in place of
+the original AVI, drawn at full physical resolution via the new
+RenderSurface::BlitPhysical. Frame numbering matches the original so
+subtitles stay in sync. Enables the libtheoradec component for ultima8.
+
+Also fixes the HD shape cache pixel format (native 0xAARRGGBB) and adds a
+'movie' autotest command.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/configure.engine               |  2 +-
+ engines/ultima/ultima8/gfx/avi_player.cpp     | 58 +++++++++++++++++--
+ engines/ultima/ultima8/gfx/avi_player.h       | 10 +++-
+ engines/ultima/ultima8/gfx/hd_shape_cache.cpp |  3 +-
+ engines/ultima/ultima8/gfx/hd_shape_cache.h   |  2 +-
+ engines/ultima/ultima8/gfx/render_surface.cpp |  9 +++
+ engines/ultima/ultima8/gfx/render_surface.h   |  4 ++
+ engines/ultima/ultima8/gumps/movie_gump.cpp   | 19 ++++--
+ engines/ultima/ultima8/gumps/movie_gump.h     |  3 +-
+ engines/ultima/ultima8/misc/autotest.cpp      |  3 +
+ engines/ultima/ultima8/misc/autotest.h        |  1 +
+ 11 files changed, 97 insertions(+), 17 deletions(-)
+
+diff --git a/engines/ultima/configure.engine b/engines/ultima/configure.engine
+index 3a7037f6..304ebb6c 100644
+--- a/engines/ultima/configure.engine
++++ b/engines/ultima/configure.engine
+@@ -5,4 +5,4 @@ add_engine akalabeth "Akalabeth" no "" "" ""
+ add_engine ultima1 "Ultima I - The First Age of Darkness" no "" "" ""
+ add_engine ultima4 "Ultima IV - Quest of the Avatar" yes "" "" "16bit"
+ add_engine ultima6 "Ultima VI = The False Prophet" yes "" "" "highres 16bit lua"
+-add_engine ultima8 "Ultima VIII - Pagan" yes "" "" "highres 16bit" "imgui jyv1 xan"
++add_engine ultima8 "Ultima VIII - Pagan" yes "" "" "highres 16bit" "imgui jyv1 xan theoradec"
+diff --git a/engines/ultima/ultima8/gfx/avi_player.cpp b/engines/ultima/ultima8/gfx/avi_player.cpp
+index f110f037..2f860947 100644
+--- a/engines/ultima/ultima8/gfx/avi_player.cpp
++++ b/engines/ultima/ultima8/gfx/avi_player.cpp
+@@ -24,15 +24,33 @@
+ #include "ultima/ultima8/gfx/render_surface.h"
+ #include "ultima/ultima8/gfx/texture.h"
+ #include "video/avi_decoder.h"
++#include "video/theora_decoder.h"
++#include "ultima/ultima8/ultima8.h"
+ 
+ namespace Ultima {
+ namespace Ultima8 {
+ 
+-AVIPlayer::AVIPlayer(Common::SeekableReadStream *rs, int width, int height, const byte *overridePal, bool noScale)
++AVIPlayer::AVIPlayer(Common::SeekableReadStream *rs, int width, int height, const byte *overridePal, bool noScale,
++					 Common::SeekableReadStream *hdrs)
+ 	: MoviePlayer(), _playing(false), _width(width), _height(height),
+-	  _doubleSize(false), _pausedMusic(false), _overridePal(overridePal) {
++	  _doubleSize(false), _pausedMusic(false), _overridePal(overridePal), _hdDecoder(nullptr) {
+ 	_decoder = new Video::AVIDecoder();
+ 	_decoder->loadStream(rs);
++
++#ifdef USE_THEORADEC
++	if (hdrs && Ultima8Engine::get_instance()->getRenderScale() > 1) {
++		_hdDecoder = new Video::TheoraDecoder();
++		if (!_hdDecoder->loadStream(hdrs)) {
++			warning("AVIPlayer: could not load HD movie, using the original");
++			delete _hdDecoder;
++			_hdDecoder = nullptr;
++		}
++	} else {
++		delete hdrs;
++	}
++#else
++	delete hdrs;
++#endif
+ 	uint32 vidWidth = _decoder->getWidth();
+ 	uint32 vidHeight = _decoder->getHeight();
+ 	if (vidWidth <= _width / 2 && vidHeight <= _height / 2 && !noScale) {
+@@ -51,6 +69,7 @@ AVIPlayer::AVIPlayer(Common::SeekableReadStream *rs, int width, int height, cons
+ 
+ AVIPlayer::~AVIPlayer() {
+ 	delete _decoder;
++	delete _hdDecoder;
+ }
+ 
+ void AVIPlayer::start() {
+@@ -61,7 +80,10 @@ void AVIPlayer::start() {
+ 	}
+ 
+ 	_playing = true;
+-	_decoder->start();
++	if (_hdDecoder)
++		_hdDecoder->start();
++	else
++		_decoder->start();
+ }
+ 
+ void AVIPlayer::stop() {
+@@ -72,10 +94,32 @@ void AVIPlayer::stop() {
+ 	}
+ 
+ 	_playing = false;
+-	_decoder->stop();
++	if (_hdDecoder)
++		_hdDecoder->stop();
++	else
++		_decoder->stop();
+ }
+ 
+ void AVIPlayer::paint(RenderSurface *surf, int /*lerp*/) {
++	if (_hdDecoder) {
++		if (_hdDecoder->endOfVideo()) {
++			_playing = false;
++			return;
++		}
++		if (_hdDecoder->needsUpdate()) {
++			const Graphics::Surface *frame = _hdDecoder->decodeNextFrame();
++			if (frame)
++				_hdFrame.copyFrom(*frame);
++		}
++		// The HD frame covers the same area as the original would, drawn at
++		// full physical resolution.
++		surf->fill32(TEX32_PACK_RGB(0, 0, 0), _xoff, _yoff, _currentFrame.w, _currentFrame.h);
++		if (_hdFrame.w)
++			surf->BlitPhysical(_hdFrame, Common::Rect(_hdFrame.w, _hdFrame.h),
++							   Common::Rect32(_xoff, _yoff, _xoff + _currentFrame.w, _yoff + _currentFrame.h));
++		return;
++	}
++
+ 	if (_decoder->endOfVideo()) {
+ 		_playing = false;
+ 		return;
+@@ -124,13 +168,15 @@ void AVIPlayer::paint(RenderSurface *surf, int /*lerp*/) {
+ }
+ 
+ void AVIPlayer::run() {
+-	if (_decoder->endOfVideo()) {
++	if ((_hdDecoder ? _hdDecoder->endOfVideo() : _decoder->endOfVideo())) {
+ 		_playing = false;
+ 	}
+ }
+ 
+ int AVIPlayer::getFrameNo() const {
+-	return _decoder->getCurFrame();
++	// HD movies are encoded at the original frame rate, so frame numbers
++	// (used for subtitles) match.
++	return _hdDecoder ? _hdDecoder->getCurFrame() : _decoder->getCurFrame();
+ }
+ 
+ void AVIPlayer::setOffset(int xoff, int yoff) {
+diff --git a/engines/ultima/ultima8/gfx/avi_player.h b/engines/ultima/ultima8/gfx/avi_player.h
+index f8442d4e..f9c5c36e 100644
+--- a/engines/ultima/ultima8/gfx/avi_player.h
++++ b/engines/ultima/ultima8/gfx/avi_player.h
+@@ -27,6 +27,7 @@
+ 
+ namespace Video {
+ class AVIDecoder;
++class VideoDecoder;
+ }
+ 
+ namespace Ultima {
+@@ -40,7 +41,11 @@ public:
+ 	//! noScale flag is set.
+ 	//! If overridePal is set, use that as the palette instead of the AVI's one.
+ 	//!
+-	AVIPlayer(Common::SeekableReadStream *rs, int width, int height, const byte *overridePal, bool noScale);
++	//! If hdrs is given (an HD Theora version of the movie) and the screen is
++	//! drawn at a render scale above 1, the HD version is played instead.
++	//!
++	AVIPlayer(Common::SeekableReadStream *rs, int width, int height, const byte *overridePal, bool noScale,
++			  Common::SeekableReadStream *hdrs = nullptr);
+ 	~AVIPlayer();
+ 
+ 	void run() override;
+@@ -62,6 +67,9 @@ private:
+ 	bool _playing;
+ 	Video::AVIDecoder *_decoder;
+ 	Graphics::ManagedSurface _currentFrame;
++	// HD replacement (Theora), played instead of _decoder when present
++	Video::VideoDecoder *_hdDecoder;
++	Graphics::ManagedSurface _hdFrame;
+ 	// Width and height of the area we've been given to play back in
+ 	uint32 _width;
+ 	uint32 _height;
+diff --git a/engines/ultima/ultima8/gfx/hd_shape_cache.cpp b/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+index 19a07b7c..6e70e6c7 100644
+--- a/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
++++ b/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+@@ -96,7 +96,8 @@ const Graphics::Surface *HDShapeCache::getFrame(uint16 flexId, uint32 shapenum,
+ 	Image::PNGDecoder png;
+ 	const Common::String filename = Common::String::format("hdshapes/%04u_%04u.png", shapenum, framenum);
+ 	if (f.open(Common::Path(filename)) && png.loadStream(f) && png.getSurface()) {
+-		result = png.getSurface()->convertTo(Graphics::PixelFormat::createFormatARGB32());
++		// Native 32-bit 0xAARRGGBB values, as RenderSurface reads them.
++		result = png.getSurface()->convertTo(Graphics::PixelFormat(4, 8, 8, 8, 8, 16, 8, 0, 24));
+ 		_loadedBytes += result->w * result->h * 4;
+ 	} else {
+ 		warning("HDShapeCache: could not load %s", filename.c_str());
+diff --git a/engines/ultima/ultima8/gfx/hd_shape_cache.h b/engines/ultima/ultima8/gfx/hd_shape_cache.h
+index d75db8b5..3984b444 100644
+--- a/engines/ultima/ultima8/gfx/hd_shape_cache.h
++++ b/engines/ultima/ultima8/gfx/hd_shape_cache.h
+@@ -52,7 +52,7 @@ public:
+ 	static HDShapeCache *get_instance();
+ 	static void destroyInstance();
+ 
+-	//! Returns the HD frame as an ARGB8888 surface, or nullptr if none exists.
++	//! Returns the HD frame (32-bit 0xAARRGGBB pixels), or nullptr if none exists.
+ 	const Graphics::Surface *getFrame(uint16 flexId, uint32 shapenum, uint32 framenum);
+ 
+ 	bool hasAny() const { return !_available.empty(); }
+diff --git a/engines/ultima/ultima8/gfx/render_surface.cpp b/engines/ultima/ultima8/gfx/render_surface.cpp
+index f94b7755..fcd9553b 100644
+--- a/engines/ultima/ultima8/gfx/render_surface.cpp
++++ b/engines/ultima/ultima8/gfx/render_surface.cpp
+@@ -370,6 +370,15 @@ void RenderSurface::Blit(const Graphics::ManagedSurface &src, const Common::Rect
+ 	}
+ }
+ 
++void RenderSurface::BlitPhysical(const Graphics::ManagedSurface &src, const Common::Rect &srcRect, const Common::Rect32 &destRect) {
++	const Common::Rect dst((_ox + destRect.left) * _scale, (_oy + destRect.top) * _scale,
++						   (_ox + destRect.right) * _scale, (_oy + destRect.bottom) * _scale);
++	if (dst.width() == srcRect.width() && dst.height() == srcRect.height())
++		_surface->blitFrom(src, srcRect, Common::Point(dst.left, dst.top));
++	else
++		_surface->blitFrom(src, srcRect, dst);
++}
++
+ void RenderSurface::CrossKeyBlitMap(const Graphics::Surface& src, const Common::Rect& srcRect, int32 dx, int32 dy, const uint32* map, const uint32 key) {
+ 	if (_scale > 1) {
+ 		const Graphics::ManagedSurface &tmp = scaleBlitSource(src, srcRect);
+diff --git a/engines/ultima/ultima8/gfx/render_surface.h b/engines/ultima/ultima8/gfx/render_surface.h
+index d9b46ad6..d921d820 100644
+--- a/engines/ultima/ultima8/gfx/render_surface.h
++++ b/engines/ultima/ultima8/gfx/render_surface.h
+@@ -187,6 +187,10 @@ public:
+ 	//! Blit a region from a Texture (Alpha == 0 -> skipped)
+ 	void Blit(const Graphics::ManagedSurface &src, const Common::Rect &srcRect, int32 dx, int32 dy, bool alpha_blend = false);
+ 
++	//! Blit a full resolution image (e.g. an HD movie frame) stretched to cover
++	//! the logical rect destRect, without first scaling it to the logical size.
++	void BlitPhysical(const Graphics::ManagedSurface &src, const Common::Rect &srcRect, const Common::Rect32 &destRect);
++
+ 	void CrossKeyBlitMap(const Graphics::Surface &src, const Common::Rect &srcRect, int32 dx, int32 dy, const uint32 *map, const uint32 key);
+ 
+ 	//! Blit a region from a Texture with a Colour blend (AlphaTex == 0 -> skipped. AlphaCol32 -> Blend Factors)
+diff --git a/engines/ultima/ultima8/gumps/movie_gump.cpp b/engines/ultima/ultima8/gumps/movie_gump.cpp
+index a7a18a8e..75fcd59e 100644
+--- a/engines/ultima/ultima8/gumps/movie_gump.cpp
++++ b/engines/ultima/ultima8/gumps/movie_gump.cpp
+@@ -77,12 +77,13 @@ static Common::String _fixCrusaderMovieName(const Common::String &s) {
+ 	return s;
+ }
+ 
+-static Common::SeekableReadStream *_tryLoadCruMovieFile(const Common::String &filename, const char *extn) {
+-	const Common::String path = Common::String::format("flics/%s.%s", filename.c_str(), extn);
++static Common::SeekableReadStream *_tryLoadCruMovieFile(const Common::String &filename, const char *extn,
++														const char *dir = "flics") {
++	const Common::String path = Common::String::format("%s/%s.%s", dir, filename.c_str(), extn);
+ 	auto *rs = new Common::File();
+ 	if (!rs->open(path.c_str())) {
+ 		// Try with a "0" in the name
+-		const Common::String adjustedfn = Common::String::format("flics/0%s.%s", filename.c_str(), extn);
++		const Common::String adjustedfn = Common::String::format("%s/0%s.%s", dir, filename.c_str(), extn);
+ 		if (!rs->open(adjustedfn.c_str())) {
+ 			delete rs;
+ 			return nullptr;
+@@ -116,13 +117,14 @@ MovieGump::MovieGump() : ModalGump(), _player(nullptr), _subtitleWidget(0), _las
+ 
+ MovieGump::MovieGump(int width, int height, Common::SeekableReadStream *rs,
+ 					 bool introMusicHack, bool noScale, const byte *overridePal,
+-					 uint32 flags, int32 layer)
++					 uint32 flags, int32 layer, Common::SeekableReadStream *hdrs)
+ 		: ModalGump(50, 50, width, height, 0, flags, layer), _subtitleWidget(0), _lastFrameNo(-1) {
+ 	uint32 stream_id = rs->readUint32BE();
+ 	rs->seek(-4, SEEK_CUR);
+ 	if (stream_id == 0x52494646) {// 'RIFF' - crusader AVIs
+-		_player = new AVIPlayer(rs, width, height, overridePal, noScale);
++		_player = new AVIPlayer(rs, width, height, overridePal, noScale, hdrs);
+ 	} else {
++		delete hdrs;
+ 		_player = new SKFPlayer(rs, width, height, introMusicHack);
+ 	}
+ }
+@@ -260,7 +262,12 @@ ProcId MovieGump::U8MovieViewer(Common::SeekableReadStream *rs, bool fade, bool
+ 	if (!rs)
+ 		return nullptr;
+ 
+-	MovieGump *gump = new MovieGump(x, y, rs, false, false, pal);
++	// HD replacement movie (Theora), used when drawing at a higher render scale.
++	Common::SeekableReadStream *hdrs = nullptr;
++	if (Ultima8Engine::get_instance()->getRenderScale() > 1)
++		hdrs = _tryLoadCruMovieFile(fname, "ogv", "flics_hd");
++
++	MovieGump *gump = new MovieGump(x, y, rs, false, false, pal, FLAG_PREVENT_SAVE, LAYER_MODAL, hdrs);
+ 
+ 	gump->InitGump(parent, true);
+ 
+diff --git a/engines/ultima/ultima8/gumps/movie_gump.h b/engines/ultima/ultima8/gumps/movie_gump.h
+index 37d4443a..ac79fb35 100644
+--- a/engines/ultima/ultima8/gumps/movie_gump.h
++++ b/engines/ultima/ultima8/gumps/movie_gump.h
+@@ -41,7 +41,8 @@ public:
+ 	MovieGump(int width, int height, Common::SeekableReadStream *rs,
+ 			  bool introMusicHack = false, bool noScale = false,
+ 			  const byte *overridePal = nullptr,
+-	          uint32 flags = FLAG_PREVENT_SAVE, int32 layer = LAYER_MODAL);
++	          uint32 flags = FLAG_PREVENT_SAVE, int32 layer = LAYER_MODAL,
++			  Common::SeekableReadStream *hdrs = nullptr);
+ 	~MovieGump() override;
+ 
+ 	void InitGump(Gump *newparent, bool take_focus = true) override;
+diff --git a/engines/ultima/ultima8/misc/autotest.cpp b/engines/ultima/ultima8/misc/autotest.cpp
+index f4df7e18..c3087727 100644
+--- a/engines/ultima/ultima8/misc/autotest.cpp
++++ b/engines/ultima/ultima8/misc/autotest.cpp
+@@ -27,6 +27,7 @@
+ #include "ultima/ultima8/kernel/mouse.h"
+ #include "ultima/ultima8/gumps/game_map_gump.h"
+ #include "ultima/ultima8/world/camera_process.h"
++#include "ultima/ultima8/gumps/movie_gump.h"
+ #include "ultima/ultima8/world/actors/main_actor.h"
+ #include "ultima/ultima8/world/get_object.h"
+ #include "common/events.h"
+@@ -210,6 +211,8 @@ void AutoTest::execute(const Common::String &line) {
+ 			debug("autotest: wrote %s", path.c_str());
+ 		}
+ 		delete ws;
++	} else if (cmd == "movie") {
++		MovieGump::CruMovieViewer(tok.nextToken(), 640, 480, nullptr, nullptr, 0);
+ 	} else if (cmd == "god") {
+ 		MainActor *av = getMainActor();
+ 		if (av)
+diff --git a/engines/ultima/ultima8/misc/autotest.h b/engines/ultima/ultima8/misc/autotest.h
+index a8598fa5..b75c5bfd 100644
+--- a/engines/ultima/ultima8/misc/autotest.h
++++ b/engines/ultima/ultima8/misc/autotest.h
+@@ -42,6 +42,7 @@ namespace Ultima8 {
+  *   logevery <ms>             - also log avatar state periodically (0 = off)
+  *   shot <path>               - save the current screen as PNG
+  *   god                       - make the avatar invincible
++ *   movie <name>              - play a Crusader movie (e.g. 01A)
+  *   newgame | load <slot> | save <slot> | quit
+  */
+ class AutoTest {
+-- 
+2.55.0.windows.5
+

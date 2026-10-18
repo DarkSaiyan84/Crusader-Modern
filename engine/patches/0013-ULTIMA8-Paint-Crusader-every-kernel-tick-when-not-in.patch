@@ -1,0 +1,175 @@
+From b99dc589eff8609b3febdca4a056122e7dd13861 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 19:27:21 +1100
+Subject: [PATCH 13/32] ULTIMA8: Paint Crusader every kernel tick when not
+ interpolating
+
+Crusader runs its processes every tick (60/s) but only painted every
+frame (2 ticks), so scrolling with the moving avatar stepped at 30 fps.
+Without interpolation, paint after each tick: map items show their
+current position and frame (Item::refreshLerpNext) and an item-tracking
+camera follows the item's current location. Game timing is unchanged.
+
+Main loop now only preloads HD art and sleeps when there is spare time
+before the next tick, so the extra painting never slows the game.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ultima/ultima8/gumps/game_map_gump.cpp    |  6 +++-
+ engines/ultima/ultima8/ultima8.cpp            | 36 +++++++++++++------
+ .../ultima/ultima8/world/camera_process.cpp   | 10 ++++++
+ engines/ultima/ultima8/world/item.cpp         | 11 ++++++
+ engines/ultima/ultima8/world/item.h           |  4 +++
+ 5 files changed, 56 insertions(+), 11 deletions(-)
+
+diff --git a/engines/ultima/ultima8/gumps/game_map_gump.cpp b/engines/ultima/ultima8/gumps/game_map_gump.cpp
+index f3fd0127..7091ce6f 100644
+--- a/engines/ultima/ultima8/gumps/game_map_gump.cpp
++++ b/engines/ultima/ultima8/gumps/game_map_gump.cpp
+@@ -109,6 +109,7 @@ void GameMapGump::PaintThis(RenderSurface *surf, int32 lerp_factor, bool scaled)
+ 	_displayList->BeginDisplayList(clipWindow, loc);
+ 
+ 	uint32 gametick = Kernel::get_instance()->getFrameNum();
++	const bool noInterpolation = !Ultima8Engine::get_instance()->isInterpolationEnabled();
+ 
+ 	bool showEditorItems = Ultima8Engine::get_instance()->isShowEditorItems();
+ 
+@@ -126,7 +127,10 @@ void GameMapGump::PaintThis(RenderSurface *surf, int32 lerp_factor, bool scaled)
+ 				if (!item) continue;
+ 
+ 				item->setupLerp(gametick);
+-				item->doLerp(lerp_factor);
++				if (noInterpolation)
++					item->refreshLerpNext(); // painted every tick: show the current state
++				else
++					item->doLerp(lerp_factor);
+ 
+ 				if (item->getZ() >= zlimit && !item->getShapeInfo()->is_draw())
+ 					continue;
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index 3e64b89b..aabb6160 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -704,9 +704,16 @@ Common::Error Ultima8Engine::runGame() {
+ 			int32 ticks = _fastTicksNow();
+ 			int32 diff = next_ticks - ticks;
+ 
++			// Without interpolation, Crusader paints after every kernel tick
++			// (60 per second) instead of every frame (2 ticks), so the avatar
++			// and the scrolling view move smoothly. Game timing is unchanged.
++			const bool paintPerTick = GAME_IS_CRUSADER && !_interpolate;
++			const int32 stepRate = paintPerTick ? _animationRate / (int32)Kernel::TICKS_PER_FRAME : _animationRate;
++			const unsigned int stepTicks = paintPerTick ? 1 : Kernel::TICKS_PER_FRAME;
++
+ 			while (diff < 0) {
+-				next_ticks += _animationRate;
+-				for (unsigned int tick = 0; tick < Kernel::TICKS_PER_FRAME; tick++) {
++				next_ticks += stepRate;
++				for (unsigned int tick = 0; tick < stepTicks; tick++) {
+ 					_kernel->runProcesses();
+ 					_desktopGump->run();
+ 				}
+@@ -719,7 +726,7 @@ Common::Error Ultima8Engine::runGame() {
+ 
+ 				// If frame skipping is off, we will only recalc next
+ 				// ticks IF the frames are taking up 'way' too much time.
+-				if (!_frameSkip && diff <= -_animationRate * 2) next_ticks = _animationRate + ticks;
++				if (!_frameSkip && diff <= -stepRate * 2) next_ticks = stepRate + ticks;
+ 
+ 				diff = next_ticks - ticks;
+ 				if (!_frameSkip) break;
+@@ -746,17 +753,26 @@ Common::Error Ultima8Engine::runGame() {
+ 		if (_autoTest)
+ 			_autoTest->update();
+ 
+-		// Use spare time to decode HD art ahead of use, so effects like
+-		// explosions don't stall the first time they appear.
+-		if (_renderScale == HDShapeCache::HD_SCALE)
+-			HDShapeCache::get_instance()->preload(2);
+-
+ 		if (_lastError.getCode() != Common::kNoError) {
+ 			return _lastError;
+ 		}
+ 
+-		// Do a delay
+-		g_system->delayMillis(5);
++		if (_frameLimit) {
++			// Only spend time we have before the next step is due, so painting
++			// every tick never slows the game down.
++			int32 spareMs = ((int32)next_ticks - (int32)_fastTicksNow()) / 3;
++
++			// Use spare time to decode HD art ahead of use, so effects like
++			// explosions don't stall the first time they appear.
++			if (spareMs > 3 && _renderScale == HDShapeCache::HD_SCALE) {
++				HDShapeCache::get_instance()->preload(MIN<int32>(spareMs - 2, 4));
++				spareMs = ((int32)next_ticks - (int32)_fastTicksNow()) / 3;
++			}
++			if (spareMs > 1)
++				g_system->delayMillis(MIN<int32>(spareMs - 1, 5));
++		} else {
++			g_system->delayMillis(5);
++		}
+ 	}
+ 	return Common::kNoError;
+ }
+diff --git a/engines/ultima/ultima8/world/camera_process.cpp b/engines/ultima/ultima8/world/camera_process.cpp
+index 47ec45ab..7fc8b24f 100644
+--- a/engines/ultima/ultima8/world/camera_process.cpp
++++ b/engines/ultima/ultima8/world/camera_process.cpp
+@@ -274,6 +274,16 @@ Point3 CameraProcess::GetLerped(int32 factor, bool noupdate) {
+ 		pt.z = ((ls.z * (256 - factor) + le.z * factor) >> 8);
+ 	}
+ 
++	// Without interpolation the map may be painted every tick; follow the
++	// item's current position so the view stays locked to it.
++	if (_time == 0 && _itemNum && !Ultima8Engine::get_instance()->isInterpolationEnabled()) {
++		const Item *item = getItem(_itemNum);
++		if (item) {
++			pt = item->getLocation();
++			pt.z += 20; //!!constant, as above
++		}
++	}
++
+ 	if (_earthquake) {
+ 		pt.x += 2 * _eqX + 4 * _eqY;
+ 		pt.y += -2 * _eqX + 4 * _eqY;
+diff --git a/engines/ultima/ultima8/world/item.cpp b/engines/ultima/ultima8/world/item.cpp
+index 837c433c..44581f85 100644
+--- a/engines/ultima/ultima8/world/item.cpp
++++ b/engines/ultima/ultima8/world/item.cpp
+@@ -1719,6 +1719,17 @@ void Item::destroy(bool delnow) {
+ //
+ // Desc: Setup the lerped info for this frame
+ //
++void Item::refreshLerpNext() {
++	if (_flags & FLG_CONTAINED)
++		return;
++	_lNext._x = _ix = _x;
++	_lNext._y = _iy = _y;
++	_lNext._z = _iz = _z;
++	_lNext._shape = _shape;
++	_lNext._frame = _frame;
++	_lPrev = _lNext;
++}
++
+ void Item::setupLerp(int32 gametick) {
+ 	// Don't need to set us up
+ 	if (_lastSetup && gametick == _lastSetup)
+diff --git a/engines/ultima/ultima8/world/item.h b/engines/ultima/ultima8/world/item.h
+index 7663ebd8..3e4d7474 100644
+--- a/engines/ultima/ultima8/world/item.h
++++ b/engines/ultima/ultima8/world/item.h
+@@ -498,6 +498,10 @@ public:
+ 	//! Setup the lerped info for this gametick and animate the item
+ 	void setupLerp(int32 gametick);
+ 
++	//! Make the draw position and frame the item's current ones (for painting
++	//! without interpolation, which may happen more than once per frame).
++	void refreshLerpNext();
++
+ 	//! The item has entered the fast area
+ 	virtual uint32 enterFastArea();
+ 
+-- 
+2.55.0.windows.5
+

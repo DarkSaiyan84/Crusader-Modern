@@ -1,0 +1,1038 @@
+From ef05c49c94fc2d7d8e304e6fe81260f6cd8ba735 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 16:39:44 +1100
+Subject: [PATCH 02/32] ULTIMA8: Add fluid movement, mouse aiming and
+ run-and-gun for Crusader
+
+New 'Fluid movement' game option (on by default):
+- Directional keys move the avatar continuously in any direction, playing
+  locomotion frames by distance travelled instead of whole animation steps.
+  Speed matches the original animations. Collision uses position checks
+  with small z steps for stairs and axis sliding along walls.
+- With a weapon drawn, the avatar faces the mouse cursor; left mouse fires.
+- Firing while moving shoots without stopping (run-and-gun), facing the
+  cursor, at the weapon's original rate of fire.
+- Modern default keys: WASD/arrows move, Q next weapon, F select item.
+
+Also adds a scripted autotest driver (cru_autotest) used to verify this.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/detection.h                    |   1 +
+ engines/ultima/detection_tables.h             |   4 +-
+ engines/ultima/metaengine.cpp                 |  13 +-
+ engines/ultima/module.mk                      |   1 +
+ engines/ultima/ultima8/metaengine.cpp         |  59 ++-
+ engines/ultima/ultima8/metaengine.h           |   2 +-
+ engines/ultima/ultima8/misc/autotest.cpp      | 219 +++++++++++
+ engines/ultima/ultima8/misc/autotest.h        |  68 ++++
+ engines/ultima/ultima8/ultima8.cpp            |  11 +-
+ engines/ultima/ultima8/ultima8.h              |   2 +
+ engines/ultima/ultima8/world/actors/actor.h   |   4 +
+ .../world/actors/cru_avatar_mover_process.cpp | 363 +++++++++++++++++-
+ .../world/actors/cru_avatar_mover_process.h   |  26 ++
+ 13 files changed, 758 insertions(+), 15 deletions(-)
+ create mode 100644 engines/ultima/ultima8/misc/autotest.cpp
+ create mode 100644 engines/ultima/ultima8/misc/autotest.h
+
+diff --git a/engines/ultima/detection.h b/engines/ultima/detection.h
+index 89acbad6..5f1d12b1 100644
+--- a/engines/ultima/detection.h
++++ b/engines/ultima/detection.h
+@@ -81,6 +81,7 @@ struct UltimaGameDescription {
+ #define GAMEOPTION_FONT_ANTIALIASING GUIO_GAMEOPTIONS9
+ #define GAMEOPTION_CAMERA_WITH_SILENCER GUIO_GAMEOPTIONS10
+ #define GAMEOPTION_ALWAYS_CHRISTMAS     GUIO_GAMEOPTIONS11
++#define GAMEOPTION_FLUID_MOVEMENT       GUIO_GAMEOPTIONS12
+ 
+ } // End of namespace Ultima
+ 
+diff --git a/engines/ultima/detection_tables.h b/engines/ultima/detection_tables.h
+index fc8bf59f..34048a24 100644
+--- a/engines/ultima/detection_tables.h
++++ b/engines/ultima/detection_tables.h
+@@ -26,8 +26,8 @@ namespace Ultima {
+ #define GUI_OPTIONS_ULTIMA4	GUIO1(GUIO_NOSPEECH)
+ #define GUI_OPTIONS_ULTIMA6	GUIO0()
+ #define GUI_OPTIONS_ULTIMA8	GUIO9(GAMEOPTION_ORIGINAL_SAVELOAD, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_FOOTSTEP_SOUNDS, GAMEOPTION_JUMP_TO_MOUSE, GAMEOPTION_FONT_REPLACEMENT, GAMEOPTION_FONT_ANTIALIASING)
+-#define GUI_OPTIONS_REMORSE	GUIO6(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER)
+-#define GUI_OPTIONS_REGRET	GUIO7(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER, GAMEOPTION_ALWAYS_CHRISTMAS)
++#define GUI_OPTIONS_REMORSE	GUIO7(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER, GAMEOPTION_FLUID_MOVEMENT)
++#define GUI_OPTIONS_REGRET	GUIO8(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER, GAMEOPTION_ALWAYS_CHRISTMAS, GAMEOPTION_FLUID_MOVEMENT)
+ #define GUI_OPTIONS_REGRET_DEMO	GUIO6(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER)
+ #define GUI_OPTIONS_MARTIAN_DREAMS GUIO0()
+ #define GUI_OPTIONS_SAVAGE_EMPIRE  GUIO0()
+diff --git a/engines/ultima/metaengine.cpp b/engines/ultima/metaengine.cpp
+index 7db2f0c1..b1dc0a86 100644
+--- a/engines/ultima/metaengine.cpp
++++ b/engines/ultima/metaengine.cpp
+@@ -172,6 +172,17 @@ static const ADExtraGuiOptionsMap optionsList[] = {
+ 			0
+ 		}
+ 	},
++	{
++		GAMEOPTION_FLUID_MOVEMENT,
++		{
++			_s("Fluid movement"),
++			_s("Move smoothly in any direction instead of in fixed animation steps."),
++			"fluid_movement",
++			true,
++			0,
++			0
++		}
++	},
+ 	AD_EXTRA_GUI_OPTIONS_TERMINATOR
+ };
+ 
+@@ -275,7 +286,7 @@ Common::KeymapArray UltimaMetaEngine::initKeymaps(const char *target) const {
+ #endif
+ #ifdef ENABLE_ULTIMA8
+ 	if (gameId == "ultima8" || gameId == "remorse" || gameId == "regret")
+-		return Ultima::Ultima8::MetaEngine::initKeymaps(gameId);
++		return Ultima::Ultima8::MetaEngine::initKeymaps(gameId, target);
+ #endif
+ 	return Common::KeymapArray();
+ }
+diff --git a/engines/ultima/module.mk b/engines/ultima/module.mk
+index 33555fc4..f0f66adf 100644
+--- a/engines/ultima/module.mk
++++ b/engines/ultima/module.mk
+@@ -540,6 +540,7 @@ MODULE_OBJS += \
+ 	ultima8/kernel/object.o \
+ 	ultima8/kernel/object_manager.o \
+ 	ultima8/kernel/process.o \
++	ultima8/misc/autotest.o \
+ 	ultima8/misc/debugger.o \
+ 	ultima8/misc/encoding.o \
+ 	ultima8/misc/id_man.o \
+diff --git a/engines/ultima/ultima8/metaengine.cpp b/engines/ultima/ultima8/metaengine.cpp
+index 5dba1f05..78c8c472 100644
+--- a/engines/ultima/ultima8/metaengine.cpp
++++ b/engines/ultima/ultima8/metaengine.cpp
+@@ -23,6 +23,7 @@
+ 
+ #include "backends/keymapper/action.h"
+ #include "backends/keymapper/standard-actions.h"
++#include "common/config-manager.h"
+ #include "common/savefile.h"
+ #include "common/system.h"
+ #include "common/translation.h"
+@@ -124,9 +125,55 @@ static const KeybindingRecord DEBUG_KEYS[] = {
+ };
+ #endif
+ 
+-Common::KeymapArray MetaEngine::initKeymaps(const Common::String &gameId) {
++// With fluid movement, Crusader uses a modern layout: WASD and the arrow keys
++// move in screen directions, and the actions that used W and S move to Q and F.
++static const struct {
++	const char *_id;
++	const char *_inputs[3];
++} CRUSADER_FLUID_KEYS[] = {
++	{ "TURN_LEFT", { "KP4", nullptr, nullptr } },
++	{ "TURN_RIGHT", { "KP6", nullptr, nullptr } },
++	{ "MOVE_FORWARD", { "KP8", nullptr, nullptr } },
++	{ "MOVE_BACK", { nullptr, nullptr, nullptr } },
++	{ "MOVE_UP", { "w", "UP", "JOY_UP" } },
++	{ "MOVE_DOWN", { "s", "DOWN", "JOY_DOWN" } },
++	{ "MOVE_LEFT", { "a", "LEFT", "JOY_LEFT" } },
++	{ "MOVE_RIGHT", { "d", "RIGHT", "JOY_RIGHT" } },
++	{ "NEXT_WEAPON", { "q", "KP_MULTIPLY", nullptr } },
++	{ "SELECT_ITEM", { "f", "KP_PLUS", nullptr } },
++	{ nullptr, { nullptr, nullptr, nullptr } }
++};
++
++static void addDefaultInputs(Common::Action *act, const KeybindingRecord *r, bool fluid) {
++	if (fluid) {
++		for (int i = 0; CRUSADER_FLUID_KEYS[i]._id; i++) {
++			if (!strcmp(CRUSADER_FLUID_KEYS[i]._id, r->_id)) {
++				for (const char *input : CRUSADER_FLUID_KEYS[i]._inputs) {
++					if (input)
++						act->addDefaultInputMapping(input);
++				}
++				return;
++			}
++		}
++	}
++	if (r->_input1)
++		act->addDefaultInputMapping(r->_input1);
++	if (r->_input2)
++		act->addDefaultInputMapping(r->_input2);
++}
++
++Common::KeymapArray MetaEngine::initKeymaps(const Common::String &gameId, const Common::String &target) {
+ 	Common::KeymapArray keymapArray;
+ 
++	bool fluid = false;
++	if (gameId != "ultima8") {
++		fluid = true;
++		if (ConfMan.hasKey("fluid_movement", target))
++			fluid = ConfMan.getBool("fluid_movement", target);
++		else if (ConfMan.hasKey("fluid_movement"))
++			fluid = ConfMan.getBool("fluid_movement");
++	}
++
+ 	// Core keymaps
+ 	Common::U32String desc = (gameId == "ultima8" ? _("Ultima VIII") : _("Crusader"));
+ 
+@@ -150,10 +197,7 @@ Common::KeymapArray MetaEngine::initKeymaps(const Common::String &gameId) {
+ 	for (const KeybindingRecord *r = COMMON_KEYS; r->_id; ++r) {
+ 		act = new Common::Action(r->_id, _(r->_desc));
+ 		act->setCustomEngineActionEvent(r->_action);
+-		if (r->_input1)
+-			act->addDefaultInputMapping(r->_input1);
+-		if (r->_input2)
+-			act->addDefaultInputMapping(r->_input2);
++		addDefaultInputs(act, r, fluid);
+ 		keyMap->addAction(act);
+ 	}
+ 
+@@ -162,10 +206,7 @@ Common::KeymapArray MetaEngine::initKeymaps(const Common::String &gameId) {
+ 	for (const KeybindingRecord *r = game_keys; r->_id; ++r) {
+ 		act = new Common::Action(r->_id, _(r->_desc));
+ 		act->setCustomEngineActionEvent(r->_action);
+-		if (r->_input1)
+-			act->addDefaultInputMapping(r->_input1);
+-		if (r->_input2)
+-			act->addDefaultInputMapping(r->_input2);
++		addDefaultInputs(act, r, fluid);
+ 		keyMap->addAction(act);
+ 	}
+ 
+diff --git a/engines/ultima/ultima8/metaengine.h b/engines/ultima/ultima8/metaengine.h
+index a827d413..0738bc9e 100644
+--- a/engines/ultima/ultima8/metaengine.h
++++ b/engines/ultima/ultima8/metaengine.h
+@@ -57,7 +57,7 @@ public:
+ 	/**
+ 	 * Initialize keymaps
+ 	 */
+-	static Common::KeymapArray initKeymaps(const Common::String &gameId);
++	static Common::KeymapArray initKeymaps(const Common::String &gameId, const Common::String &target);
+ 
+ 	/**
+ 	 * Return meta information from the specified save state for saves that do not have ExtendedSavegameHeader
+diff --git a/engines/ultima/ultima8/misc/autotest.cpp b/engines/ultima/ultima8/misc/autotest.cpp
+new file mode 100644
+index 00000000..7d8c81af
+--- /dev/null
++++ b/engines/ultima/ultima8/misc/autotest.cpp
+@@ -0,0 +1,219 @@
++/* ScummVM - Graphic Adventure Engine
++ *
++ * ScummVM is the legal property of its developers, whose names
++ * are too numerous to list here. Please refer to the COPYRIGHT
++ * file distributed with this source distribution.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "ultima/ultima8/misc/autotest.h"
++#include "ultima/ultima8/ultima8.h"
++#include "ultima/ultima8/metaengine.h"
++#include "ultima/ultima8/gfx/render_surface.h"
++#include "ultima/ultima8/kernel/kernel.h"
++#include "ultima/ultima8/kernel/mouse.h"
++#include "ultima/ultima8/gumps/game_map_gump.h"
++#include "ultima/ultima8/world/camera_process.h"
++#include "ultima/ultima8/world/actors/main_actor.h"
++#include "ultima/ultima8/world/get_object.h"
++#include "common/events.h"
++#include "common/file.h"
++#include "common/fs.h"
++#include "common/system.h"
++#include "common/tokenizer.h"
++#include "image/png.h"
++
++namespace Ultima {
++namespace Ultima8 {
++
++static const struct {
++	const char *name;
++	KeybindingAction action;
++} AUTOTEST_ACTIONS[] = {
++	{ "MOVE_UP", ACTION_MOVE_UP }, { "MOVE_DOWN", ACTION_MOVE_DOWN },
++	{ "MOVE_LEFT", ACTION_MOVE_LEFT }, { "MOVE_RIGHT", ACTION_MOVE_RIGHT },
++	{ "MOVE_RUN", ACTION_MOVE_RUN }, { "MOVE_STEP", ACTION_MOVE_STEP },
++	{ "MOVE_FORWARD", ACTION_MOVE_FORWARD }, { "MOVE_BACK", ACTION_MOVE_BACK },
++	{ "TURN_LEFT", ACTION_TURN_LEFT }, { "TURN_RIGHT", ACTION_TURN_RIGHT },
++	{ "ATTACK", ACTION_ATTACK }, { "COMBAT", ACTION_COMBAT },
++	{ "JUMP", ACTION_JUMP }, { "MENU", ACTION_MENU },
++	{ "ROLL_LEFT", ACTION_ROLL_LEFT }, { "ROLL_RIGHT", ACTION_ROLL_RIGHT },
++	{ "TOGGLE_CROUCH", ACTION_TOGGLE_CROUCH }, { "SELECT_ITEMS", ACTION_SELECT_ITEMS },
++	{ "USE_SELECTION", ACTION_USE_SELECTION }, { "NEXT_WEAPON", ACTION_NEXT_WEAPON },
++};
++
++static const struct {
++	const char *name;
++	Common::KeyCode code;
++	uint16 ascii;
++} AUTOTEST_KEYS[] = {
++	{ "ESCAPE", Common::KEYCODE_ESCAPE, Common::ASCII_ESCAPE },
++	{ "RETURN", Common::KEYCODE_RETURN, Common::ASCII_RETURN },
++	{ "SPACE", Common::KEYCODE_SPACE, ' ' },
++	{ "Y", Common::KEYCODE_y, 'y' },
++	{ "N", Common::KEYCODE_n, 'n' },
++};
++
++AutoTest::AutoTest() : _pc(0), _waitUntil(0), _logEvery(0), _nextLog(0) {
++}
++
++bool AutoTest::loadScript(const Common::String &path) {
++	Common::FSNode node(Common::Path(path, Common::Path::kNativeSeparator));
++	Common::SeekableReadStream *rs = node.createReadStream();
++	if (!rs) {
++		warning("autotest: cannot open %s", path.c_str());
++		return false;
++	}
++	while (!rs->eos()) {
++		Common::String line = rs->readLine();
++		line.trim();
++		if (!line.empty() && line[0] != '#')
++			_lines.push_back(line);
++	}
++	delete rs;
++	debug("autotest: loaded %u commands from %s", _lines.size(), path.c_str());
++	return true;
++}
++
++void AutoTest::update() {
++	const uint32 now = g_system->getMillis();
++	if (_logEvery && now >= _nextLog) {
++		logAvatar("tick");
++		_nextLog = now + _logEvery;
++	}
++	while (_pc < _lines.size() && now >= _waitUntil) {
++		execute(_lines[_pc++]);
++	}
++}
++
++void AutoTest::logAvatar(const Common::String &label) {
++	const MainActor *av = getMainActor();
++	if (!av) {
++		debug("autotest[%s]: no avatar", label.c_str());
++		return;
++	}
++	const Point3 pt = av->getLocation();
++	// Avatar screen position (same formula as the mover's mouse aiming).
++	int32 sx = 0, sy = 0;
++	GameMapGump *gmg = Ultima8Engine::get_instance()->getGameMapGump();
++	if (gmg) {
++		const Point3 c = CameraProcess::GetCameraLocation();
++		sx = (pt.x - pt.y) / 4 - (c.x - c.y) / 4;
++		sy = (pt.x + pt.y) / 8 - pt.z - ((c.x + c.y) / 8 - c.z);
++		gmg->GumpToScreenSpace(sx, sy);
++	}
++	int32 mx, my;
++	Mouse::get_instance()->getMouseCoords(mx, my);
++	const Item *wpn = getItem(av->getActiveWeapon());
++	debug("autotest[%s]: t=%u frameNum=%u map=%d pos=%d,%d,%d dir=%d shapeFrame=%u lastAnim=%d busy=%d combat=%d flipped=%d screen=%d,%d mouse=%d,%d ammo=%d",
++		label.c_str(), g_system->getMillis(), Kernel::get_instance()->getFrameNum(),
++		av->getMapNum(), pt.x, pt.y, pt.z, (int)av->getDir(), av->getFrame(),
++		(int)av->getLastAnim(), av->isBusy() ? 1 : 0, av->isInCombat() ? 1 : 0,
++		av->hasFlags(Item::FLG_FLIPPED) ? 1 : 0, sx, sy, mx, my,
++		wpn ? (int)wpn->getQuality() : -1);
++}
++
++void AutoTest::execute(const Common::String &line) {
++	Common::StringTokenizer tok(line, " ");
++	const Common::String cmd = tok.nextToken();
++	Ultima8Engine *engine = Ultima8Engine::get_instance();
++	debug("autotest> %s", line.c_str());
++
++	if (cmd == "wait") {
++		_waitUntil = g_system->getMillis() + atoi(tok.nextToken().c_str());
++	} else if (cmd == "action") {
++		const Common::String name = tok.nextToken();
++		const bool start = (tok.nextToken() != "end");
++		for (const auto &a : AUTOTEST_ACTIONS) {
++			if (name == a.name) {
++				Common::Event ev;
++				ev.type = start ? Common::EVENT_CUSTOM_ENGINE_ACTION_START : Common::EVENT_CUSTOM_ENGINE_ACTION_END;
++				ev.customType = a.action;
++				g_system->getEventManager()->pushEvent(ev);
++				return;
++			}
++		}
++		warning("autotest: unknown action %s", name.c_str());
++	} else if (cmd == "key") {
++		const Common::String name = tok.nextToken();
++		for (const auto &k : AUTOTEST_KEYS) {
++			if (name == k.name) {
++				Common::Event ev;
++				ev.type = Common::EVENT_KEYDOWN;
++				ev.kbd = Common::KeyState(k.code, k.ascii);
++				g_system->getEventManager()->pushEvent(ev);
++				ev.type = Common::EVENT_KEYUP;
++				g_system->getEventManager()->pushEvent(ev);
++				return;
++			}
++		}
++		warning("autotest: unknown key %s", name.c_str());
++	} else if (cmd == "mousedown" || cmd == "mouseup") {
++		Common::Event ev;
++		int32 mx, my;
++		Mouse::get_instance()->getMouseCoords(mx, my);
++		ev.mouse.x = mx;
++		ev.mouse.y = my;
++		ev.type = (cmd == "mousedown") ? Common::EVENT_LBUTTONDOWN : Common::EVENT_LBUTTONUP;
++		g_system->getEventManager()->pushEvent(ev);
++	} else if (cmd == "click" || cmd == "mousemove") {
++		// Coordinates are in game screen pixels (640x480 for Crusader).
++		Common::Event ev;
++		ev.mouse.x = atoi(tok.nextToken().c_str());
++		ev.mouse.y = atoi(tok.nextToken().c_str());
++		ev.type = Common::EVENT_MOUSEMOVE;
++		g_system->warpMouse(ev.mouse.x, ev.mouse.y);
++		g_system->getEventManager()->pushEvent(ev);
++		if (cmd == "click") {
++			ev.type = Common::EVENT_LBUTTONDOWN;
++			g_system->getEventManager()->pushEvent(ev);
++			ev.type = Common::EVENT_LBUTTONUP;
++			g_system->getEventManager()->pushEvent(ev);
++		}
++	} else if (cmd == "log") {
++		logAvatar(tok.empty() ? "log" : tok.nextToken());
++	} else if (cmd == "logevery") {
++		_logEvery = atoi(tok.nextToken().c_str());
++		_nextLog = 0;
++	} else if (cmd == "shot") {
++		const Common::String path = tok.nextToken();
++		RenderSurface *screen = engine->getRenderScreen();
++		Common::FSNode node(Common::Path(path, Common::Path::kNativeSeparator));
++		Common::SeekableWriteStream *ws = node.createWriteStream(false);
++		if (screen && ws) {
++			Image::writePNG(*ws, *screen->getRawSurface()->surfacePtr());
++			debug("autotest: wrote %s", path.c_str());
++		}
++		delete ws;
++	} else if (cmd == "god") {
++		MainActor *av = getMainActor();
++		if (av)
++			av->setActorFlag(Actor::ACT_INVINCIBLE);
++	} else if (cmd == "newgame") {
++		engine->newGame(-1);
++	} else if (cmd == "load") {
++		engine->loadGameState(atoi(tok.nextToken().c_str()));
++	} else if (cmd == "save") {
++		engine->saveGameState(atoi(tok.nextToken().c_str()), "autotest", false);
++	} else if (cmd == "quit") {
++		engine->quitGame();
++	} else {
++		warning("autotest: unknown command %s", cmd.c_str());
++	}
++}
++
++} // End of namespace Ultima8
++} // End of namespace Ultima
+diff --git a/engines/ultima/ultima8/misc/autotest.h b/engines/ultima/ultima8/misc/autotest.h
+new file mode 100644
+index 00000000..1ec4d2a6
+--- /dev/null
++++ b/engines/ultima/ultima8/misc/autotest.h
+@@ -0,0 +1,68 @@
++/* ScummVM - Graphic Adventure Engine
++ *
++ * ScummVM is the legal property of its developers, whose names
++ * are too numerous to list here. Please refer to the COPYRIGHT
++ * file distributed with this source distribution.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#ifndef ULTIMA8_MISC_AUTOTEST_H
++#define ULTIMA8_MISC_AUTOTEST_H
++
++#include "common/array.h"
++#include "common/str.h"
++
++namespace Ultima {
++namespace Ultima8 {
++
++/**
++ * Scripted test driver, enabled with the "cru_autotest" config key pointing
++ * at a text script.  One command per line:
++ *   wait <ms>                 - pause script
++ *   action <NAME> start|end   - send an engine keymap action (e.g. MOVE_UP)
++ *   key <NAME>                - tap a raw key (ESCAPE, RETURN, SPACE, Y, N)
++ *   click <x> <y>             - left click at game screen coordinates
++ *   mousemove <x> <y>         - move the mouse to game screen coordinates
++ *   mousedown | mouseup       - press or release the left button where the mouse is
++ *   log [label]               - write avatar state to the debug log
++ *   logevery <ms>             - also log avatar state periodically (0 = off)
++ *   shot <path>               - save the current screen as PNG
++ *   god                       - make the avatar invincible
++ *   newgame | load <slot> | save <slot> | quit
++ */
++class AutoTest {
++public:
++	AutoTest();
++	bool loadScript(const Common::String &path);
++	//! Called once per main-loop iteration, after painting.
++	void update();
++	bool isActive() const { return !_lines.empty(); }
++
++private:
++	void execute(const Common::String &line);
++	void logAvatar(const Common::String &label);
++
++	Common::Array<Common::String> _lines;
++	uint _pc;
++	uint32 _waitUntil;
++	uint32 _logEvery;
++	uint32 _nextLog;
++};
++
++} // End of namespace Ultima8
++} // End of namespace Ultima
++
++#endif
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index 8efd441b..a27e2118 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -31,6 +31,7 @@
+ #include "common/fs.h"
+ #include "graphics/surface.h"
+ #include "video/avi_decoder.h"
++#include "ultima/ultima8/misc/autotest.h"
+ #include "ultima/ultima.h"
+ #include "ultima/ultima8/audio/audio_mixer.h"
+ #include "ultima/ultima8/audio/cru_music_process.h"
+@@ -121,7 +122,7 @@ Ultima8Engine *Ultima8Engine::_instance = nullptr;
+ 
+ Ultima8Engine::Ultima8Engine(OSystem *syst, const Ultima::UltimaGameDescription *gameDesc) :
+ 		Engine(syst), _gameDescription(gameDesc), _randomSource("Ultima8"),
+-		_isRunning(false),  _gameInfo(nullptr),
++		_isRunning(false), _autoTest(nullptr), _gameInfo(nullptr),
+ 		_configFileMan(nullptr), _saveCount(0), _game(nullptr), _lastError(Common::kNoError),
+ 		_kernel(nullptr), _objectManager(nullptr), _mouse(nullptr), _ucMachine(nullptr),
+ 		_screen(nullptr), _fontManager(nullptr), _paletteManager(nullptr), _gameData(nullptr),
+@@ -137,6 +138,7 @@ Ultima8Engine::Ultima8Engine(OSystem *syst, const Ultima::UltimaGameDescription
+ }
+ 
+ Ultima8Engine::~Ultima8Engine() {
++	delete _autoTest;
+ 	delete _kernel;
+ 	delete _objectManager;
+ 	delete _audioMixer;
+@@ -202,6 +204,10 @@ Common::Error Ultima8Engine::run() {
+ 
+ 	Common::Error result = initialize();
+ 	if (result.getCode() == Common::kNoError) {
++		if (ConfMan.hasKey("cru_autotest")) {
++			_autoTest = new AutoTest();
++			_autoTest->loadScript(ConfMan.get("cru_autotest"));
++		}
+ 		result = runGame();
+ 		deinitialize();
+ 	}
+@@ -723,6 +729,9 @@ Common::Error Ultima8Engine::runGame() {
+ 		// Paint Screen
+ 		paint();
+ 
++		if (_autoTest)
++			_autoTest->update();
++
+ 		if (_lastError.getCode() != Common::kNoError) {
+ 			return _lastError;
+ 		}
+diff --git a/engines/ultima/ultima8/ultima8.h b/engines/ultima/ultima8/ultima8.h
+index 581c1705..de8a0af3 100644
+--- a/engines/ultima/ultima8/ultima8.h
++++ b/engines/ultima/ultima8/ultima8.h
+@@ -36,6 +36,7 @@ namespace Ultima {
+ namespace Ultima8 {
+ 
+ class Debugger;
++class AutoTest;
+ class Kernel;
+ class UCMachine;
+ class Game;
+@@ -67,6 +68,7 @@ private:
+ 	Common::RandomSource _randomSource;
+ 
+ 	bool _isRunning;
++	AutoTest *_autoTest;
+ 	GameInfo *_gameInfo;
+ 	const UltimaGameDescription *_gameDescription;
+ 
+diff --git a/engines/ultima/ultima8/world/actors/actor.h b/engines/ultima/ultima8/world/actors/actor.h
+index bcd624dc..c44c8485 100644
+--- a/engines/ultima/ultima8/world/actors/actor.h
++++ b/engines/ultima/ultima8/world/actors/actor.h
+@@ -113,6 +113,10 @@ public:
+ 	void setLastAnim(Animation::Sequence anim) {
+ 		_lastAnim = anim;
+ 	}
++	//! Set the frame index within the current animation (used for weapon overlays)
++	void setAnimFrame(uint16 frame) {
++		_animFrame = frame;
++	}
+ 	Direction getDir() const {
+ 		return _direction;
+ 	}
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+index c4d259c8..a4217ebd 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+@@ -29,6 +29,16 @@
+ #include "ultima/ultima8/world/world.h"
+ #include "ultima/ultima8/misc/direction_util.h"
+ #include "ultima/ultima8/audio/audio_process.h"
++#include "ultima/ultima8/games/game_data.h"
++#include "ultima/ultima8/gfx/anim_dat.h"
++#include "ultima/ultima8/gfx/main_shape_archive.h"
++#include "ultima/ultima8/world/actors/anim_action.h"
++#include "ultima/ultima8/world/camera_process.h"
++#include "ultima/ultima8/world/actors/auto_firer_process.h"
++#include "ultima/ultima8/gumps/game_map_gump.h"
++#include "ultima/ultima8/kernel/mouse.h"
++#include "ultima/ultima8/ultima8.h"
++#include "common/config-manager.h"
+ 
+ namespace Ultima {
+ namespace Ultima8 {
+@@ -38,7 +48,9 @@ DEFINE_RUNTIME_CLASSTYPE_CODE(CruAvatarMoverProcess)
+ static const int REBEL_BASE_MAP = 40;
+ 
+ CruAvatarMoverProcess::CruAvatarMoverProcess() : AvatarMoverProcess(),
+-_avatarAngle(-1), _SGA1Loaded(false), _nextFireTick(0), _lastNPCAlertTick(0) {
++_avatarAngle(-1), _SGA1Loaded(false), _nextFireTick(0), _lastNPCAlertTick(0),
++_fluidMoving(false), _fluidAnim(Animation::stand), _fluidFrame(0), _fluidDist(0),
++_mouseAimActive(false), _lastMouseX(-1), _lastMouseY(-1) {
+ }
+ 
+ 
+@@ -61,6 +73,9 @@ void CruAvatarMoverProcess::run() {
+ 	if (!avatar)
+ 		return;
+ 
++	if (handleFluidMovement())
++		return;
++
+ 	// When in combat and not running, update the angle.
+ 	// Otherwise, angle is kept as -1 and direction is just actor dir.
+ 	if (avatar->isInCombat() && (avatar->getLastAnim() != Animation::run)) {
+@@ -733,5 +748,351 @@ bool CruAvatarMoverProcess::loadData(Common::ReadStream *rs, uint32 version) {
+ 	return true;
+ }
+ 
++// Animations that fluid movement may cut short: locomotion and standing poses.
++static bool _isFluidInterruptibleAnim(Animation::Sequence anim) {
++	switch (anim) {
++	case Animation::stand:
++	case Animation::step:
++	case Animation::walk:
++	case Animation::run:
++	case Animation::startRun:
++	case Animation::startRunSmallWeapon:
++	case Animation::startRunLargeWeapon:
++	case Animation::combatRunSmallWeapon:
++	case Animation::combatRunLargeWeapon:
++	case Animation::stopRunningAndDrawSmallWeapon:
++	case Animation::combatStand:
++	case Animation::advance:
++	case Animation::retreat:
++		return true;
++	default:
++		return false;
++	}
++}
++
++// True if the avatar's queued/running animation may be cut short.  Checks the
++// actual animation process rather than lastAnim, which only updates once a new
++// animation starts running (so a just-queued attack still reports the old anim).
++static bool _canInterruptAvatarAnim(const Actor *avatar) {
++	Kernel *kernel = Kernel::get_instance();
++	const uint32 count = kernel->getNumProcesses(avatar->getObjId(), ActorAnimProcess::ACTOR_ANIM_PROC_TYPE);
++	if (count == 0)
++		return true;
++	if (count > 1)
++		return false;
++	const ActorAnimProcess *proc = dynamic_cast<const ActorAnimProcess *>(
++		kernel->findProcess(avatar->getObjId(), ActorAnimProcess::ACTOR_ANIM_PROC_TYPE));
++	return proc && _isFluidInterruptibleAnim(proc->getAction());
++}
++
++Animation::Sequence CruAvatarMoverProcess::fluidMoveAnim(const Actor *avatar) const {
++	// Modern default: run. Holding the run key walks instead.
++	const bool walk = hasMovementFlags(MOVE_RUN);
++	Actor *a = const_cast<Actor *>(avatar);
++	if (avatar->isInCombat()) {
++		const Animation::Sequence anim = walk ? Animation::advance : Animation::combatRunSmallWeapon;
++		if (a->hasAnim(anim))
++			return anim;
++	}
++	if (!walk && a->hasAnim(Animation::run))
++		return Animation::run;
++	return Animation::walk;
++}
++
++bool CruAvatarMoverProcess::fluidTryMove(Actor *avatar, int32 dx, int32 dy, Direction dir) {
++	if (!dx && !dy)
++		return true;
++
++	const CurrentMap *cm = World::get_instance()->getCurrentMap();
++	const Point3 pt = avatar->getLocation();
++	int32 xd, yd, zd;
++	avatar->getFootpadWorld(xd, yd, zd);
++	const uint32 shapeflags = avatar->getShapeInfo()->_flags;
++	const Box start(pt.x, pt.y, pt.z, xd, yd, zd);
++
++	// Try the full move, then sliding along each axis.  For each, allow small
++	// steps up or down so stairs and ramps are followed.
++	const int32 moves[3][2] = { { dx, dy }, { dx, 0 }, { 0, dy } };
++	static const int32 zsteps[] = { 0, 8, -8, 16, -16 };
++	for (const auto &mv : moves) {
++		if (!mv[0] && !mv[1])
++			continue;
++		for (const int32 dz : zsteps) {
++			const Box target(pt.x + mv[0], pt.y + mv[1], pt.z + dz, xd, yd, zd);
++			const PositionInfo info = cm->getPositionInfo(target, start, shapeflags, avatar->getObjId());
++			if (info.valid && info.supported) {
++				// Forced collideMove, as the animation process does, so eggs,
++				// triggers and touch events fire normally.
++				avatar->collideMove(pt.x + mv[0], pt.y + mv[1], pt.z + dz, false, true);
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++bool CruAvatarMoverProcess::getMouseAimDir(const Actor *avatar, Direction &dir) const {
++	GameMapGump *gmg = Ultima8Engine::get_instance()->getGameMapGump();
++	const Mouse *mouse = Mouse::get_instance();
++	if (!gmg || !mouse)
++		return false;
++
++	// Avatar's screen position, computed like GameMapGump::GetLocationOfItem
++	// but without disturbing the avatar's interpolation state.
++	const Point3 a = avatar->getLocation();
++	const Point3 c = CameraProcess::GetCameraLocation();
++	int32 sx = (a.x - a.y) / 4 - (c.x - c.y) / 4;
++	int32 sy = (a.x + a.y) / 8 - a.z - ((c.x + c.y) / 8 - c.z);
++	gmg->GumpToScreenSpace(sx, sy);
++	sy -= 24; // aim from the chest, not the feet
++
++	int32 mx, my;
++	mouse->getMouseCoords(mx, my);
++	const int32 dsx = mx - sx;
++	const int32 dsy = my - sy;
++	if (ABS(dsx) < 4 && ABS(dsy) < 4)
++		return false;
++
++	// Invert the isometric projection: screen x ~ (x - y), screen y ~ (x + y) / 2.
++	const int32 wx = dsx + 2 * dsy;
++	const int32 wy = 2 * dsy - dsx;
++	dir = Direction_GetWorldDir(wy, wx, dirmode_16dirs);
++	return true;
++}
++
++void CruAvatarMoverProcess::fireWhileMoving(Actor *avatar, Direction dir) {
++	if (avatar->getObjId() != kMainActorId || avatar->getMapNum() == REBEL_BASE_MAP)
++		return;
++	Item *wpn = getItem(avatar->getActiveWeapon());
++	if (!wpn || !wpn->getShapeInfo() || !wpn->getShapeInfo()->_weaponInfo)
++		return;
++	const WeaponInfo *wpninfo = wpn->getShapeInfo()->_weaponInfo;
++
++	Kernel *kernel = Kernel::get_instance();
++	if (kernel->getTickNum() < _nextFireTick)
++		return;
++
++	int shotsleft;
++	if (wpninfo->_ammoShape)
++		shotsleft = wpn->getQuality();
++	else if (wpninfo->_energyUse)
++		shotsleft = avatar->getMana() / wpninfo->_energyUse;
++	else
++		shotsleft = 1;
++
++	// Reloading, and the SGA1's per-shot reload, use the original handling.
++	if (!shotsleft || wpn->getShape() == 0x332) {
++		tryAttack();
++		return;
++	}
++
++	// Muzzle position comes from the attack animation's firing frame.
++	const uint32 actionnum = AnimDat::getActionNumberForSequence(Animation::attack, avatar);
++	const AnimAction *action = GameData::get_instance()->getMainShapes()->getAnim(avatar->getShape(), actionnum);
++	if (!action)
++		return;
++	const AnimFrame *fireframe = nullptr;
++	for (unsigned int i = 0; i < action->getSize(); i++) {
++		const AnimFrame &f = action->getFrame(dir, i);
++		if (f.is_cruattack()) {
++			fireframe = &f;
++			break;
++		}
++	}
++	if (!fireframe) {
++		tryAttack();
++		return;
++	}
++
++	if (wpninfo->_damageType == 6)
++		kernel->addProcess(new AutoFirerProcess());
++	avatar->fireWeapon(fireframe->cru_attackx(), fireframe->cru_attacky(), fireframe->cru_attackz(),
++					   dir, wpninfo->_damageType, true);
++	AudioProcess *audio = AudioProcess::get_instance();
++	if (audio)
++		audio->playSFX(wpninfo->_sound, 0x80, avatar->getObjId(), 0, false);
++
++	if (wpninfo->_ammoShape)
++		wpn->setQuality(shotsleft - 1);
++	else if (wpninfo->_energyUse)
++		avatar->setMana(avatar->getMana() - wpninfo->_energyUse);
++	checkForAlertingNPCs();
++
++	// Same rate of fire as the original: the weapon's shot delay, or the
++	// length of the attack animation for weapons that wait for it.
++	uint32 delay = wpninfo->_shotDelay;
++	if (!delay)
++		delay = action->getSize() * (action->getFrameRepeat() + 1);
++	_nextFireTick = kernel->getTickNum() + delay;
++}
++
++void CruAvatarMoverProcess::stopFluidMovement(Actor *avatar) {
++	_fluidMoving = false;
++	const Animation::Sequence standanim = avatar->isInCombat() ? Animation::combatStand : Animation::stand;
++	avatar->setToStartOfAnim(standanim);
++	avatar->setLastAnim(standanim);
++	avatar->setAnimFrame(0);
++}
++
++bool CruAvatarMoverProcess::handleFluidMovement() {
++	if (!ConfMan.hasKey("fluid_movement") || !ConfMan.getBool("fluid_movement"))
++		return false;
++
++	Actor *avatar = getControlledActor();
++	if (!avatar || avatar->isDead() || avatar->isKneeling() ||
++		!avatar->hasFlags(Item::FLG_FASTAREA) || avatar->getGravityPID() != 0 ||
++		Ultima8Engine::get_instance()->isAvatarInStasis()) {
++		_fluidMoving = false;
++		return false;
++	}
++
++	// Rolls, side-steps, crouch, mouse movement and tank-style keys keep the
++	// original behaviour.
++	if (hasMovementFlags(MOVE_MOUSE_DIRECTION | MOVE_STEP | MOVE_FORWARD | MOVE_BACK |
++						 MOVE_TURN_LEFT | MOVE_TURN_RIGHT | MOVE_SHORT_JUMP |
++						 MOVE_ROLL_LEFT | MOVE_ROLL_RIGHT | MOVE_STEP_LEFT | MOVE_STEP_RIGHT |
++						 MOVE_STEP_FORWARD | MOVE_STEP_BACK | MOVE_TOGGLE_CROUCH)) {
++		if (hasMovementFlags(MOVE_TURN_LEFT | MOVE_TURN_RIGHT))
++			_mouseAimActive = false;
++		_fluidMoving = false;
++		return false;
++	}
++
++	// Mouse aiming becomes active as soon as the mouse is moved.
++	int32 mx, my;
++	Mouse::get_instance()->getMouseCoords(mx, my);
++	if (mx != _lastMouseX || my != _lastMouseY) {
++		if (_lastMouseX >= 0)
++			_mouseAimActive = true;
++		_lastMouseX = mx;
++		_lastMouseY = my;
++	}
++	Direction aimdir = avatar->getDir();
++	const bool haveAim = _mouseAimActive && avatar->isInCombat() &&
++		avatar->getMapNum() != REBEL_BASE_MAP && getMouseAimDir(avatar, aimdir);
++	const bool mouseFire = haveAim && _mouseButton[0].isState(MBS_DOWN);
++
++	int x, y;
++	getMovementFlagAxes(x, y);
++	if (x == 0 && y == 0) {
++		if (haveAim) {
++			// Standing with weapon drawn: face the cursor, fire on left button.
++			const bool wantFire = mouseFire || hasMovementFlags(MOVE_ATTACKING);
++			if (avatar->isBusy()) {
++				if (!_canInterruptAvatarAnim(avatar) ||
++					(aimdir == avatar->getDir() && !wantFire))
++					return false;
++				Kernel::get_instance()->killProcesses(avatar->getObjId(), ActorAnimProcess::ACTOR_ANIM_PROC_TYPE, true);
++			}
++			_fluidMoving = false;
++			if (avatar->getDir() != aimdir || avatar->getLastAnim() != Animation::combatStand) {
++				avatar->setDir(aimdir);
++				stopFluidMovement(avatar);
++			}
++			_avatarAngle = Direction_ToCentidegrees(aimdir);
++			if (wantFire)
++				tryAttack();
++			_idleTime = 0;
++			return true;
++		}
++		if (_fluidMoving && !avatar->isBusy())
++			stopFluidMovement(avatar);
++		_fluidMoving = false;
++		return false;
++	}
++
++	if (avatar->isBusy()) {
++		if (!_canInterruptAvatarAnim(avatar))
++			return false;
++		Kernel::get_instance()->killProcesses(avatar->getObjId(), ActorAnimProcess::ACTOR_ANIM_PROC_TYPE, true);
++	}
++
++	// Screen up is world north-west and screen right is world north-east.
++	const int32 wx = x - y;
++	const int32 wy = -x - y;
++	const Direction dir = Direction_GetWorldDir(wy, wx, dirmode_16dirs);
++
++	// Jump while moving: leap in the movement direction.
++	if (hasMovementFlags(MOVE_JUMP) && avatar->hasAnim(Animation::jumpForward)) {
++		clearMovementFlag(MOVE_JUMP);
++		_fluidMoving = false;
++		avatar->setDir(dir);
++		avatar->clearInCombat();
++		step(Animation::jumpForward, dir);
++		return true;
++	}
++
++	const bool firing = (hasMovementFlags(MOVE_ATTACKING) || mouseFire) &&
++		avatar->getMapNum() != REBEL_BASE_MAP;
++	if (firing && !avatar->isInCombat())
++		avatar->setInCombat(0);
++	// While firing with the mouse, face the cursor (strafe); otherwise face
++	// the direction of travel.
++	const Direction facedir = mouseFire ? aimdir : dir;
++
++	const Animation::Sequence anim = fluidMoveAnim(avatar);
++	const uint32 actionnum = AnimDat::getActionNumberForSequence(anim, avatar);
++	const AnimAction *action = GameData::get_instance()->getMainShapes()->getAnim(avatar->getShape(), actionnum);
++	if (!action || action->getSize() == 0)
++		return false;
++	const unsigned int nframes = action->getSize();
++
++	if (!_fluidMoving || anim != _fluidAnim) {
++		_fluidAnim = anim;
++		_fluidFrame = 0;
++		_fluidDist = 0;
++	}
++
++	// Speed matches the original animation: average distance per animation
++	// frame in this direction, spread over the frame's repeat ticks.
++	int32 deltasum = 0;
++	for (unsigned int i = 0; i < nframes; i++)
++		deltasum += ABS(action->getFrame(dir, i)._deltaDir);
++	const double factorlen = sqrt((double)(Direction_XFactor(dir) * Direction_XFactor(dir) +
++										   Direction_YFactor(dir) * Direction_YFactor(dir)));
++	const double frameLen = MAX(1.0, 4.0 * deltasum * factorlen / nframes);
++	const double speed = frameLen / (action->getFrameRepeat() + 1);
++
++	const double inputlen = sqrt((double)(wx * wx + wy * wy));
++	const int32 mdx = (int32)round(wx / inputlen * speed);
++	const int32 mdy = (int32)round(wy / inputlen * speed);
++
++	avatar->setDir(facedir);
++	_avatarAngle = avatar->isInCombat() ? Direction_ToCentidegrees(facedir) : -1;
++
++	if (fluidTryMove(avatar, mdx, mdy, dir)) {
++		_fluidDist += (int32)(speed * 256);
++		while (_fluidDist >= (int32)(frameLen * 256)) {
++			_fluidDist -= (int32)(frameLen * 256);
++			_fluidFrame = (_fluidFrame + 1) % nframes;
++			const AnimFrame &sf = action->getFrame(facedir, _fluidFrame);
++			if (sf._sfx) {
++				AudioProcess *audio = AudioProcess::get_instance();
++				if (audio)
++					audio->playSFX(sf._sfx, 0x60, avatar->getObjId(), 0);
++			}
++		}
++		const AnimFrame &f = action->getFrame(facedir, _fluidFrame);
++		avatar->setFrame(f._frame);
++		if (f.is_cruflipped())
++			avatar->setFlag(Item::FLG_FLIPPED);
++		else
++			avatar->clearFlag(Item::FLG_FLIPPED);
++		avatar->setAnimFrame(_fluidFrame);
++		avatar->setLastAnim(anim);
++		_fluidMoving = true;
++	} else {
++		// Blocked: stand facing the requested direction.
++		stopFluidMovement(avatar);
++		_fluidMoving = true;
++	}
++
++	if (firing)
++		fireWhileMoving(avatar, facedir);
++
++	_idleTime = 0;
++	return true;
++}
++
+ } // End of namespace Ultima8
+ } // End of namespace Ultima
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
+index 8f97d884..8e41c19f 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
+@@ -28,6 +28,8 @@
+ namespace Ultima {
+ namespace Ultima8 {
+ 
++class Actor;
++
+ /**
+  * Mover process that replicates the feel of Crusader - moving, combat, jumps, etc.
+  * Tries sliding left and right if movement is blocked.  Walking cancels combat.
+@@ -88,6 +90,30 @@ private:
+ 	void step(Animation::Sequence action, Direction direction, bool adjusted = false);
+ 
+ 	bool checkOneShotMove(Direction direction);
++
++	/**
++	 * Fluid movement: move the avatar continuously in the direction of the
++	 * movement keys/stick, playing locomotion frames by distance travelled,
++	 * instead of committing to whole animation steps.
++	 * Returns true if it handled the avatar this tick.
++	 */
++	bool handleFluidMovement();
++	void stopFluidMovement(Actor *avatar);
++	Animation::Sequence fluidMoveAnim(const Actor *avatar) const;
++	bool fluidTryMove(Actor *avatar, int32 dx, int32 dy, Direction dir);
++	//! World direction from the avatar to the mouse cursor. False if unavailable.
++	bool getMouseAimDir(const Actor *avatar, Direction &dir) const;
++	//! Run-and-gun: fire the active weapon without stopping for the attack animation.
++	void fireWhileMoving(Actor *avatar, Direction dir);
++
++	bool _fluidMoving;
++	//! Mouse aiming is active once the mouse moves; keyboard turning disables it.
++	bool _mouseAimActive;
++	int32 _lastMouseX, _lastMouseY;
++	Animation::Sequence _fluidAnim;
++	unsigned int _fluidFrame;
++	//! Distance travelled since the last locomotion frame change (world units * 256)
++	int32 _fluidDist;
+ };
+ 
+ } // End of namespace Ultima8
+-- 
+2.55.0.windows.5
+

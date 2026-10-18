@@ -1,0 +1,85 @@
+From 9ac4834d32e8ffef97289135948f2ce9082b1320 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 15:45:23 +1100
+Subject: [PATCH 01/32] ULTIMA8: Add cru_dump_movies option to export Crusader
+ movie frames
+
+Decodes every flics/*.avi with the engine's own Xan decoder and writes
+each frame as PNG, for offline restoration and upscaling.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/ultima8/ultima8.cpp | 49 ++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index 8d6056e5..8efd441b 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -28,6 +28,9 @@
+ #include "engines/dialogs.h"
+ #include "engines/util.h"
+ #include "image/png.h"
++#include "common/fs.h"
++#include "graphics/surface.h"
++#include "video/avi_decoder.h"
+ #include "ultima/ultima.h"
+ #include "ultima/ultima8/audio/audio_mixer.h"
+ #include "ultima/ultima8/audio/cru_music_process.h"
+@@ -150,7 +153,53 @@ Ultima8Engine::~Ultima8Engine() {
+ 	_instance = nullptr;
+ }
+ 
++// Export every frame of every Crusader movie as PNG using the engine's own
++// Xan decoder.  Enabled by setting "cru_dump_movies" to an output directory.
++static void dumpCruMovies(const Common::FSNode &gameDir, const Common::FSNode &outRoot) {
++	Common::FSList files;
++	const Common::FSNode flicsDir = gameDir.getChild("flics");
++	if (!flicsDir.getChildren(files, Common::FSNode::kListFilesOnly)) {
++		warning("cru_dump_movies: no flics directory in %s", gameDir.getPath().toString().c_str());
++		return;
++	}
++	outRoot.createDirectory();
++	for (const Common::FSNode &file : files) {
++		const Common::String name = file.getName();
++		if (!name.hasSuffixIgnoreCase(".avi"))
++			continue;
++		Common::SeekableReadStream *rs = file.createReadStream();
++		Video::AVIDecoder decoder;
++		if (!rs || !decoder.loadStream(rs)) {
++			warning("cru_dump_movies: could not open %s", name.c_str());
++			continue;
++		}
++		const Common::FSNode movieDir = outRoot.getChild(Common::String(name.c_str(), name.size() - 4));
++		movieDir.createDirectory();
++		int written = 0;
++		while (!decoder.endOfVideo()) {
++			const Graphics::Surface *frame = decoder.decodeNextFrame();
++			if (!frame)
++				break;
++			const Common::FSNode png = movieDir.getChild(Common::String::format("f%05d.png", written));
++			Common::SeekableWriteStream *ws = png.createWriteStream(false);
++			if (!ws)
++				break;
++			Image::writePNG(*ws, *frame, decoder.getPalette());
++			delete ws;
++			written++;
++		}
++		debug("cru_dump_movies: %s -> %d frames", name.c_str(), written);
++	}
++}
++
+ Common::Error Ultima8Engine::run() {
++	if (ConfMan.hasKey("cru_dump_movies")) {
++		const Common::FSNode gameDir(ConfMan.getPath("path"));
++		const Common::FSNode outRoot(Common::Path(ConfMan.get("cru_dump_movies"), Common::Path::kNativeSeparator));
++		dumpCruMovies(gameDir, outRoot);
++		return Common::kNoError;
++	}
++
+ 	Common::Error result = initialize();
+ 	if (result.getCode() == Common::kNoError) {
+ 		result = runGame();
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,8 @@
+# Game data and generated art never go in the repo
+*.FLX
+*.flx
+GAME.GOG
+Play/
+Media/
+work/
+*.zip

@@ -1,0 +1,247 @@
+From d179f57e54c63884b5b070cb15e54c825c6eff86 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 18:48:35 +1100
+Subject: [PATCH 11/32] ULTIMA8: More responsive Crusader mouse aiming; Smooth
+ motion option
+
+- Left click on the game map draws the weapon and fires, even holstered.
+- The crosshair follows the exact aim angle instead of the 16 facings.
+- With the weapon drawn and the mouse in use, the avatar faces the aim
+  while moving (strafing animations as before).
+- New 'Smooth motion' game option (interpolation) for Crusader.
+- Autotest logs aim angle and button state.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/detection.h                    |  1 +
+ engines/ultima/detection_tables.h             |  2 +-
+ engines/ultima/metaengine.cpp                 | 11 +++++
+ engines/ultima/ultima8/misc/autotest.cpp      |  8 +++-
+ engines/ultima/ultima8/ultima8.cpp            |  3 +-
+ .../world/actors/cru_avatar_mover_process.cpp | 41 +++++++++++++++----
+ .../world/actors/cru_avatar_mover_process.h   |  7 +++-
+ 7 files changed, 59 insertions(+), 14 deletions(-)
+
+diff --git a/engines/ultima/detection.h b/engines/ultima/detection.h
+index 5f1d12b1..ef49c701 100644
+--- a/engines/ultima/detection.h
++++ b/engines/ultima/detection.h
+@@ -82,6 +82,7 @@ struct UltimaGameDescription {
+ #define GAMEOPTION_CAMERA_WITH_SILENCER GUIO_GAMEOPTIONS10
+ #define GAMEOPTION_ALWAYS_CHRISTMAS     GUIO_GAMEOPTIONS11
+ #define GAMEOPTION_FLUID_MOVEMENT       GUIO_GAMEOPTIONS12
++#define GAMEOPTION_SMOOTH_MOTION        GUIO_GAMEOPTIONS13
+ 
+ } // End of namespace Ultima
+ 
+diff --git a/engines/ultima/detection_tables.h b/engines/ultima/detection_tables.h
+index 34048a24..9168b920 100644
+--- a/engines/ultima/detection_tables.h
++++ b/engines/ultima/detection_tables.h
+@@ -27,7 +27,7 @@ namespace Ultima {
+ #define GUI_OPTIONS_ULTIMA6	GUIO0()
+ #define GUI_OPTIONS_ULTIMA8	GUIO9(GAMEOPTION_ORIGINAL_SAVELOAD, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_FOOTSTEP_SOUNDS, GAMEOPTION_JUMP_TO_MOUSE, GAMEOPTION_FONT_REPLACEMENT, GAMEOPTION_FONT_ANTIALIASING)
+ #define GUI_OPTIONS_REMORSE	GUIO7(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER, GAMEOPTION_FLUID_MOVEMENT)
+-#define GUI_OPTIONS_REGRET	GUIO8(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER, GAMEOPTION_ALWAYS_CHRISTMAS, GAMEOPTION_FLUID_MOVEMENT)
++#define GUI_OPTIONS_REGRET	GUIO9(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER, GAMEOPTION_ALWAYS_CHRISTMAS, GAMEOPTION_FLUID_MOVEMENT, GAMEOPTION_SMOOTH_MOTION)
+ #define GUI_OPTIONS_REGRET_DEMO	GUIO6(GUIO_NOMIDI, GAMEOPTION_FRAME_SKIPPING, GAMEOPTION_FRAME_LIMITING, GAMEOPTION_CHEATS, GAMEOPTION_HIGH_RESOLUTION, GAMEOPTION_CAMERA_WITH_SILENCER)
+ #define GUI_OPTIONS_MARTIAN_DREAMS GUIO0()
+ #define GUI_OPTIONS_SAVAGE_EMPIRE  GUIO0()
+diff --git a/engines/ultima/metaengine.cpp b/engines/ultima/metaengine.cpp
+index 4e42c66e..11e48c81 100644
+--- a/engines/ultima/metaengine.cpp
++++ b/engines/ultima/metaengine.cpp
+@@ -183,6 +183,17 @@ static const ADExtraGuiOptionsMap optionsList[] = {
+ 			0
+ 		}
+ 	},
++	{
++		GAMEOPTION_SMOOTH_MOTION,
++		{
++			_s("Smooth motion"),
++			_s("Draw in-between positions so movement and scrolling look smooth on fast displays."),
++			"interpolate",
++			true,
++			0,
++			0
++		}
++	},
+ 	AD_EXTRA_GUI_OPTIONS_TERMINATOR
+ };
+ 
+diff --git a/engines/ultima/ultima8/misc/autotest.cpp b/engines/ultima/ultima8/misc/autotest.cpp
+index e4422f8a..024b2628 100644
+--- a/engines/ultima/ultima8/misc/autotest.cpp
++++ b/engines/ultima/ultima8/misc/autotest.cpp
+@@ -28,6 +28,7 @@
+ #include "ultima/ultima8/gumps/game_map_gump.h"
+ #include "ultima/ultima8/world/camera_process.h"
+ #include "ultima/ultima8/gumps/movie_gump.h"
++#include "ultima/ultima8/world/actors/cru_avatar_mover_process.h"
+ #include "ultima/ultima8/world/actors/main_actor.h"
+ #include "ultima/ultima8/world/get_object.h"
+ #include "common/events.h"
+@@ -132,12 +133,15 @@ void AutoTest::logAvatar(const Common::String &label) {
+ 	int32 mx, my;
+ 	Mouse::get_instance()->getMouseCoords(mx, my);
+ 	const Item *wpn = getItem(av->getActiveWeapon());
+-	debug("autotest[%s]: t=%u frameNum=%u map=%d pos=%d,%d,%d dir=%d shapeFrame=%u lastAnim=%d busy=%d combat=%d flipped=%d screen=%d,%d mouse=%d,%d ammo=%d",
++	const CruAvatarMoverProcess *cru = dynamic_cast<const CruAvatarMoverProcess *>(Ultima8Engine::get_instance()->getAvatarMoverProcess());
++	const int aimdeg = cru ? (int)cru->getAvatarAngleDegrees() : -1;
++	debug("autotest[%s]: t=%u frameNum=%u map=%d pos=%d,%d,%d dir=%d shapeFrame=%u lastAnim=%d busy=%d combat=%d flipped=%d screen=%d,%d mouse=%d,%d ammo=%d aim=%d lmb=%d mapbtn=%d attackflag=%d",
+ 		label.c_str(), g_system->getMillis(), Kernel::get_instance()->getFrameNum(),
+ 		av->getMapNum(), pt.x, pt.y, pt.z, (int)av->getDir(), av->getFrame(),
+ 		(int)av->getLastAnim(), av->isBusy() ? 1 : 0, av->isInCombat() ? 1 : 0,
+ 		av->hasFlags(Item::FLG_FLIPPED) ? 1 : 0, sx, sy, mx, my,
+-		wpn ? (int)wpn->getQuality() : -1);
++		wpn ? (int)wpn->getQuality() : -1, aimdeg, Mouse::get_instance()->isMouseDownEvent(Mouse::BUTTON_LEFT) ? 1 : 0,
++		cru && cru->isMapButtonDown() ? 1 : 0, cru && cru->hasMovementFlags(AvatarMoverProcess::MOVE_ATTACKING) ? 1 : 0);
+ }
+ 
+ void AutoTest::execute(const Common::String &line) {
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index a431479d..3e64b89b 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -650,7 +650,8 @@ Common::Error Ultima8Engine::startupGame() {
+ 	ConfMan.registerDefault("font_antialiasing", true);
+ 	ConfMan.registerDefault("frameSkip", false);
+ 	ConfMan.registerDefault("frameLimit", true);
+-	// Position interpolation looks nice on U8, but causes Crusader to look janky.
++	// Position interpolation looks nice on U8. Crusader used to look janky with
++	// it because of camera lerp bugs (now fixed); it is the "Smooth motion" option.
+ 	ConfMan.registerDefault("interpolate", _gameInfo->_type == GameInfo::GAME_U8);
+ 	ConfMan.registerDefault("cheat", false);
+ 
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+index d42f91bf..c9993bfd 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+@@ -862,7 +862,15 @@ void CruAvatarMoverProcess::onJoystickAxis(int axis, int position) {
+ 		_aimStickY = position;
+ }
+ 
+-bool CruAvatarMoverProcess::getMouseAimDir(const Actor *avatar, Direction &dir) const {
++// Exact world angle (centidegrees, 0 = north, clockwise; as _avatarAngle) for a world vector.
++static int32 _worldVectorToCentidegrees(int32 wx, int32 wy) {
++	int32 cd = (int32)round(Math::rad2deg(atan2((double)wx, (double)-wy)) * 100.0);
++	if (cd < 0)
++		cd += 36000;
++	return cd % 36000;
++}
++
++bool CruAvatarMoverProcess::getMouseAimDir(const Actor *avatar, Direction &dir, int32 *angle) const {
+ 	GameMapGump *gmg = Ultima8Engine::get_instance()->getGameMapGump();
+ 	const Mouse *mouse = Mouse::get_instance();
+ 	if (!gmg || !mouse)
+@@ -888,6 +896,8 @@ bool CruAvatarMoverProcess::getMouseAimDir(const Actor *avatar, Direction &dir)
+ 	const int32 wx = dsx + 2 * dsy;
+ 	const int32 wy = 2 * dsy - dsx;
+ 	dir = Direction_GetWorldDir(wy, wx, dirmode_16dirs);
++	if (angle)
++		*angle = _worldVectorToCentidegrees(wx, wy);
+ 	return true;
+ }
+ 
+@@ -999,6 +1009,7 @@ bool CruAvatarMoverProcess::handleFluidMovement() {
+ 		_lastMouseY = my;
+ 	}
+ 	Direction aimdir = avatar->getDir();
++	int32 aimAngle = Direction_ToCentidegrees(aimdir);
+ 	const bool canAim = avatar->getMapNum() != REBEL_BASE_MAP;
+ 
+ 	// Right stick aims (and readies the weapon) once pushed past the dead zone.
+@@ -1008,11 +1019,21 @@ bool CruAvatarMoverProcess::handleFluidMovement() {
+ 		_mouseAimActive = false;
+ 		if (!avatar->isInCombat())
+ 			avatar->setInCombat(0);
+-		aimdir = Direction_GetWorldDir(2 * _aimStickY - _aimStickX, _aimStickX + 2 * _aimStickY, dirmode_16dirs);
++		const int32 swx = _aimStickX + 2 * _aimStickY, swy = 2 * _aimStickY - _aimStickX;
++		aimdir = Direction_GetWorldDir(swy, swx, dirmode_16dirs);
++		aimAngle = _worldVectorToCentidegrees(swx, swy);
++	}
++
++	// Left button on the game world fires: draw the weapon if needed.
++	// (The mover only receives button presses made on the game map.)
++	if (canAim && !stickAim && _mouseButton[0].isState(MBS_DOWN)) {
++		_mouseAimActive = true;
++		if (!avatar->isInCombat())
++			avatar->setInCombat(0);
+ 	}
+ 
+ 	const bool haveAim = stickAim || (canAim && _mouseAimActive && avatar->isInCombat() &&
+-		getMouseAimDir(avatar, aimdir));
++		getMouseAimDir(avatar, aimdir, &aimAngle));
+ 	const bool mouseFire = haveAim && !stickAim && _mouseButton[0].isState(MBS_DOWN);
+ 
+ 	int x, y;
+@@ -1032,7 +1053,9 @@ bool CruAvatarMoverProcess::handleFluidMovement() {
+ 				avatar->setDir(aimdir);
+ 				stopFluidMovement(avatar);
+ 			}
+-			_avatarAngle = Direction_ToCentidegrees(aimdir);
++			// Exact angle, so the crosshair sits on the aim rather than
++			// snapping between the 16 facing directions.
++			_avatarAngle = aimAngle;
+ 			if (wantFire)
+ 				tryAttack();
+ 			_idleTime = 0;
+@@ -1069,9 +1092,9 @@ bool CruAvatarMoverProcess::handleFluidMovement() {
+ 		avatar->getMapNum() != REBEL_BASE_MAP;
+ 	if (firing && !avatar->isInCombat())
+ 		avatar->setInCombat(0);
+-	// Face the direction of travel, except while firing with the mouse or
+-	// aiming with the right stick: then face the aim and strafe.
+-	const bool strafing = mouseFire || stickAim;
++	// With an aim (weapon drawn and mouse in use, or the right stick), face
++	// it and strafe; otherwise face the direction of travel.
++	const bool strafing = haveAim;
+ 	Direction facedir = strafing ? aimdir : dir;
+ 
+ 	// The locomotion animation sets the speed of travel.
+@@ -1104,7 +1127,7 @@ bool CruAvatarMoverProcess::handleFluidMovement() {
+ 	if (!fluidTryMove(avatar, mdx, mdy, dir, movedx, movedy)) {
+ 		// Blocked: stand facing the requested direction.
+ 		avatar->setDir(facedir);
+-		_avatarAngle = avatar->isInCombat() ? Direction_ToCentidegrees(facedir) : -1;
++		_avatarAngle = avatar->isInCombat() ? (strafing ? aimAngle : Direction_ToCentidegrees(facedir)) : -1;
+ 		stopFluidMovement(avatar);
+ 		_fluidMoving = true;
+ 		if (firing)
+@@ -1153,7 +1176,7 @@ bool CruAvatarMoverProcess::handleFluidMovement() {
+ 	const double frameLen = frameLength(visaction, facedir);
+ 
+ 	avatar->setDir(facedir);
+-	_avatarAngle = avatar->isInCombat() ? Direction_ToCentidegrees(facedir) : -1;
++	_avatarAngle = avatar->isInCombat() ? (strafing ? aimAngle : Direction_ToCentidegrees(facedir)) : -1;
+ 
+ 	{
+ 		_fluidDist += (int32)(speed * 256);
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
+index fac3b230..bd85e516 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
+@@ -56,6 +56,11 @@ public:
+ 	//! Analog stick input, used to aim with the right stick in fluid movement.
+ 	void onJoystickAxis(int axis, int position);
+ 
++	//! Is the left mouse button held on the game map (for diagnostics)
++	bool isMapButtonDown() const {
++		return _mouseButton[0].isState(MBS_DOWN);
++	}
++
+ private:
+ 	/** Try readying or firing weapon. */
+ 	void tryAttack();
+@@ -106,7 +111,7 @@ private:
+ 	//! Move by (dx, dy), sliding along walls if needed. Reports the move made.
+ 	bool fluidTryMove(Actor *avatar, int32 dx, int32 dy, Direction dir, int32 &movedx, int32 &movedy);
+ 	//! World direction from the avatar to the mouse cursor. False if unavailable.
+-	bool getMouseAimDir(const Actor *avatar, Direction &dir) const;
++	bool getMouseAimDir(const Actor *avatar, Direction &dir, int32 *angle = nullptr) const;
+ 	//! Run-and-gun: fire the active weapon without stopping for the attack animation.
+ 	void fireWhileMoving(Actor *avatar, Direction dir);
+ 
+-- 
+2.55.0.windows.5
+

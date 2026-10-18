@@ -1,0 +1,46 @@
+From f322d6dcb333da82d90a8e40d2bbcc5708d1b90a Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 18:16:59 +1100
+Subject: [PATCH 09/32] ULTIMA8: Don't set up item lerp in GetLocationOfItem
+ for fast-area items
+
+With interpolation on, use the lerp already set up by the map paint
+instead of setting it up mid-frame, so Crusader can run interpolated
+without the avatar drawing behind the camera.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/ultima8/gumps/game_map_gump.cpp | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/engines/ultima/ultima8/gumps/game_map_gump.cpp b/engines/ultima/ultima8/gumps/game_map_gump.cpp
+index eb6f363a..f3fd0127 100644
+--- a/engines/ultima/ultima8/gumps/game_map_gump.cpp
++++ b/engines/ultima/ultima8/gumps/game_map_gump.cpp
+@@ -240,13 +240,19 @@ bool GameMapGump::GetLocationOfItem(uint16 itemid, int32 &gx, int32 &gy,
+ 		return false;
+ 
+ 	Point3 i;
+-	if (item->hasFlags(Item::FLG_FASTAREA) && !Ultima8Engine::get_instance()->isInterpolationEnabled()) {
+-		// Without interpolation items are drawn at their current location.
+-		// Don't set up the lerp here: this is called during process ticks
++	if (item->hasFlags(Item::FLG_FASTAREA)) {
++		// Fast-area items have their lerp set up when the map is painted.
++		// Don't set it up here: this is called during process ticks
+ 		// (crosshair, target reticle...), and setting it up mid-frame froze
+ 		// the item's draw position for the rest of the frame, so a moving
+ 		// avatar was sometimes drawn a tick behind the camera.
+-		i = item->getLocation();
++		if (Ultima8Engine::get_instance()->isInterpolationEnabled()) {
++			Item *nonconst = const_cast<Item *>(item);
++			nonconst->doLerp(lerp_factor);
++			i = item->getLerped();
++		} else {
++			i = item->getLocation();
++		}
+ 	} else {
+ 		// Hacks be us. Force the item into the fast area
+ 		item->setupLerp(Kernel::get_instance()->getFrameNum());
+-- 
+2.55.0.windows.5
+

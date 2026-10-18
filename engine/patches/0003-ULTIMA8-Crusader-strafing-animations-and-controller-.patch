@@ -1,0 +1,302 @@
+From 7065ce9b140413ff89abe8bd389311f20e1981c8 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 16:44:29 +1100
+Subject: [PATCH 03/32] ULTIMA8: Crusader strafing animations and controller
+ aiming
+
+- Strafing shows side-step or backpedal animations so legs follow the
+  direction of travel while the avatar faces the aim.
+- With weapon drawn, the avatar always faces the mouse aim while moving.
+- Right analog stick aims (and readies the weapon); right trigger fires,
+  left trigger walks, left stick moves.
+- Check the queued animation process (not lastAnim) before interrupting,
+  so a just-queued attack is never cancelled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/ultima8/metaengine.cpp         |  28 +++--
+ engines/ultima/ultima8/misc/autotest.cpp      |  10 ++
+ engines/ultima/ultima8/misc/autotest.h        |   1 +
+ engines/ultima/ultima8/ultima8.cpp            |   6 +
+ .../world/actors/cru_avatar_mover_process.cpp | 103 +++++++++++++-----
+ .../world/actors/cru_avatar_mover_process.h   |   5 +
+ 6 files changed, 114 insertions(+), 39 deletions(-)
+
+diff --git a/engines/ultima/ultima8/metaengine.cpp b/engines/ultima/ultima8/metaengine.cpp
+index 78c8c472..d8e99bc1 100644
+--- a/engines/ultima/ultima8/metaengine.cpp
++++ b/engines/ultima/ultima8/metaengine.cpp
+@@ -127,21 +127,25 @@ static const KeybindingRecord DEBUG_KEYS[] = {
+ 
+ // With fluid movement, Crusader uses a modern layout: WASD and the arrow keys
+ // move in screen directions, and the actions that used W and S move to Q and F.
++// On a controller: left stick/d-pad moves, right stick aims, right trigger
++// fires and left trigger walks.
+ static const struct {
+ 	const char *_id;
+-	const char *_inputs[3];
++	const char *_inputs[4];
+ } CRUSADER_FLUID_KEYS[] = {
+-	{ "TURN_LEFT", { "KP4", nullptr, nullptr } },
+-	{ "TURN_RIGHT", { "KP6", nullptr, nullptr } },
+-	{ "MOVE_FORWARD", { "KP8", nullptr, nullptr } },
+-	{ "MOVE_BACK", { nullptr, nullptr, nullptr } },
+-	{ "MOVE_UP", { "w", "UP", "JOY_UP" } },
+-	{ "MOVE_DOWN", { "s", "DOWN", "JOY_DOWN" } },
+-	{ "MOVE_LEFT", { "a", "LEFT", "JOY_LEFT" } },
+-	{ "MOVE_RIGHT", { "d", "RIGHT", "JOY_RIGHT" } },
+-	{ "NEXT_WEAPON", { "q", "KP_MULTIPLY", nullptr } },
+-	{ "SELECT_ITEM", { "f", "KP_PLUS", nullptr } },
+-	{ nullptr, { nullptr, nullptr, nullptr } }
++	{ "TURN_LEFT", { "KP4", nullptr, nullptr, nullptr } },
++	{ "TURN_RIGHT", { "KP6", nullptr, nullptr, nullptr } },
++	{ "MOVE_FORWARD", { "KP8", nullptr, nullptr, nullptr } },
++	{ "MOVE_BACK", { nullptr, nullptr, nullptr, nullptr } },
++	{ "MOVE_UP", { "w", "UP", "JOY_UP", "JOY_LEFT_STICK_Y-" } },
++	{ "MOVE_DOWN", { "s", "DOWN", "JOY_DOWN", "JOY_LEFT_STICK_Y+" } },
++	{ "MOVE_LEFT", { "a", "LEFT", "JOY_LEFT", "JOY_LEFT_STICK_X-" } },
++	{ "MOVE_RIGHT", { "d", "RIGHT", "JOY_RIGHT", "JOY_LEFT_STICK_X+" } },
++	{ "MOVE_RUN", { "LSHIFT", "JOY_LEFT_TRIGGER", nullptr, nullptr } },
++	{ "ATTACK", { "SPACE", "KP0", "JOY_RIGHT_TRIGGER", nullptr } },
++	{ "NEXT_WEAPON", { "q", "KP_MULTIPLY", nullptr, nullptr } },
++	{ "SELECT_ITEM", { "f", "KP_PLUS", nullptr, nullptr } },
++	{ nullptr, { nullptr, nullptr, nullptr, nullptr } }
+ };
+ 
+ static void addDefaultInputs(Common::Action *act, const KeybindingRecord *r, bool fluid) {
+diff --git a/engines/ultima/ultima8/misc/autotest.cpp b/engines/ultima/ultima8/misc/autotest.cpp
+index 7d8c81af..f037b52d 100644
+--- a/engines/ultima/ultima8/misc/autotest.cpp
++++ b/engines/ultima/ultima8/misc/autotest.cpp
+@@ -161,6 +161,16 @@ void AutoTest::execute(const Common::String &line) {
+ 			}
+ 		}
+ 		warning("autotest: unknown key %s", name.c_str());
++	} else if (cmd == "rstick") {
++		// Simulate the right analog stick (-32768..32767 per axis).
++		Common::Event ev;
++		ev.type = Common::EVENT_JOYAXIS_MOTION;
++		ev.joystick.axis = Common::JOYSTICK_AXIS_RIGHT_STICK_X;
++		ev.joystick.position = atoi(tok.nextToken().c_str());
++		g_system->getEventManager()->pushEvent(ev);
++		ev.joystick.axis = Common::JOYSTICK_AXIS_RIGHT_STICK_Y;
++		ev.joystick.position = atoi(tok.nextToken().c_str());
++		g_system->getEventManager()->pushEvent(ev);
+ 	} else if (cmd == "mousedown" || cmd == "mouseup") {
+ 		Common::Event ev;
+ 		int32 mx, my;
+diff --git a/engines/ultima/ultima8/misc/autotest.h b/engines/ultima/ultima8/misc/autotest.h
+index 1ec4d2a6..a8598fa5 100644
+--- a/engines/ultima/ultima8/misc/autotest.h
++++ b/engines/ultima/ultima8/misc/autotest.h
+@@ -37,6 +37,7 @@ namespace Ultima8 {
+  *   click <x> <y>             - left click at game screen coordinates
+  *   mousemove <x> <y>         - move the mouse to game screen coordinates
+  *   mousedown | mouseup       - press or release the left button where the mouse is
++ *   rstick <x> <y>            - set the right analog stick position
+  *   log [label]               - write avatar state to the debug log
+  *   logevery <ms>             - also log avatar state periodically (0 = off)
+  *   shot <path>               - save the current screen as PNG
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index a27e2118..5dc71304 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -886,6 +886,12 @@ void Ultima8Engine::handleEvent(const Common::Event &event) {
+ 	case Common::EVENT_MOUSEMOVE:
+ 		_mouse->setMouseCoords(event.mouse.x, event.mouse.y);
+ 		break;
++	case Common::EVENT_JOYAXIS_MOTION: {
++		CruAvatarMoverProcess *cruMover = dynamic_cast<CruAvatarMoverProcess *>(_avatarMoverProcess);
++		if (cruMover)
++			cruMover->onJoystickAxis(event.joystick.axis, event.joystick.position);
++		break;
++	}
+ 
+ 	case Common::EVENT_LBUTTONDOWN:
+ 	case Common::EVENT_MBUTTONDOWN:
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+index a4217ebd..91c35485 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+@@ -50,7 +50,7 @@ static const int REBEL_BASE_MAP = 40;
+ CruAvatarMoverProcess::CruAvatarMoverProcess() : AvatarMoverProcess(),
+ _avatarAngle(-1), _SGA1Loaded(false), _nextFireTick(0), _lastNPCAlertTick(0),
+ _fluidMoving(false), _fluidAnim(Animation::stand), _fluidFrame(0), _fluidDist(0),
+-_mouseAimActive(false), _lastMouseX(-1), _lastMouseY(-1) {
++_mouseAimActive(false), _lastMouseX(-1), _lastMouseY(-1), _aimStickX(0), _aimStickY(0) {
+ }
+ 
+ 
+@@ -831,6 +831,13 @@ bool CruAvatarMoverProcess::fluidTryMove(Actor *avatar, int32 dx, int32 dy, Dire
+ 	return false;
+ }
+ 
++void CruAvatarMoverProcess::onJoystickAxis(int axis, int position) {
++	if (axis == Common::JOYSTICK_AXIS_RIGHT_STICK_X)
++		_aimStickX = position;
++	else if (axis == Common::JOYSTICK_AXIS_RIGHT_STICK_Y)
++		_aimStickY = position;
++}
++
+ bool CruAvatarMoverProcess::getMouseAimDir(const Actor *avatar, Direction &dir) const {
+ 	GameMapGump *gmg = Ultima8Engine::get_instance()->getGameMapGump();
+ 	const Mouse *mouse = Mouse::get_instance();
+@@ -968,9 +975,21 @@ bool CruAvatarMoverProcess::handleFluidMovement() {
+ 		_lastMouseY = my;
+ 	}
+ 	Direction aimdir = avatar->getDir();
+-	const bool haveAim = _mouseAimActive && avatar->isInCombat() &&
+-		avatar->getMapNum() != REBEL_BASE_MAP && getMouseAimDir(avatar, aimdir);
+-	const bool mouseFire = haveAim && _mouseButton[0].isState(MBS_DOWN);
++	const bool canAim = avatar->getMapNum() != REBEL_BASE_MAP;
++
++	// Right stick aims (and readies the weapon) once pushed past the dead zone.
++	const double stickLen = sqrt((double)_aimStickX * _aimStickX + (double)_aimStickY * _aimStickY);
++	const bool stickAim = canAim && stickLen > 12000;
++	if (stickAim) {
++		_mouseAimActive = false;
++		if (!avatar->isInCombat())
++			avatar->setInCombat(0);
++		aimdir = Direction_GetWorldDir(2 * _aimStickY - _aimStickX, _aimStickX + 2 * _aimStickY, dirmode_16dirs);
++	}
++
++	const bool haveAim = stickAim || (canAim && _mouseAimActive && avatar->isInCombat() &&
++		getMouseAimDir(avatar, aimdir));
++	const bool mouseFire = haveAim && !stickAim && _mouseButton[0].isState(MBS_DOWN);
+ 
+ 	int x, y;
+ 	getMovementFlagAxes(x, y);
+@@ -1026,32 +1045,62 @@ bool CruAvatarMoverProcess::handleFluidMovement() {
+ 		avatar->getMapNum() != REBEL_BASE_MAP;
+ 	if (firing && !avatar->isInCombat())
+ 		avatar->setInCombat(0);
+-	// While firing with the mouse, face the cursor (strafe); otherwise face
+-	// the direction of travel.
+-	const Direction facedir = mouseFire ? aimdir : dir;
+-
+-	const Animation::Sequence anim = fluidMoveAnim(avatar);
+-	const uint32 actionnum = AnimDat::getActionNumberForSequence(anim, avatar);
+-	const AnimAction *action = GameData::get_instance()->getMainShapes()->getAnim(avatar->getShape(), actionnum);
+-	if (!action || action->getSize() == 0)
++	// With an aim (mouse cursor or right stick), face it while moving (strafe);
++	// otherwise face the direction of travel.
++	const Direction facedir = haveAim ? aimdir : dir;
++
++	// The locomotion animation sets the speed of travel.
++	const Animation::Sequence moveanim = fluidMoveAnim(avatar);
++	const MainShapeArchive *shapes = GameData::get_instance()->getMainShapes();
++	const AnimAction *moveaction = shapes->getAnim(avatar->getShape(),
++		AnimDat::getActionNumberForSequence(moveanim, avatar));
++	if (!moveaction || moveaction->getSize() == 0)
+ 		return false;
+-	const unsigned int nframes = action->getSize();
+ 
+-	if (!_fluidMoving || anim != _fluidAnim) {
+-		_fluidAnim = anim;
++	// When strafing, show a side-step or backpedal instead of running in the
++	// facing direction, so the legs match the direction of travel.
++	Animation::Sequence visanim = moveanim;
++	if (facedir != dir && avatar->isInCombat()) {
++		const int rel = ((int)dir - (int)facedir + 16) % 16;
++		Animation::Sequence strafe = moveanim;
++		if (rel >= 3 && rel <= 5)
++			strafe = Animation::slideRight;
++		else if (rel >= 11 && rel <= 13)
++			strafe = Animation::slideLeft;
++		else if (rel >= 6 && rel <= 10)
++			strafe = Animation::retreat;
++		if (strafe != moveanim && avatar->hasAnim(strafe))
++			visanim = strafe;
++	}
++	const AnimAction *visaction = (visanim == moveanim) ? moveaction :
++		shapes->getAnim(avatar->getShape(), AnimDat::getActionNumberForSequence(visanim, avatar));
++	if (!visaction || visaction->getSize() == 0) {
++		visanim = moveanim;
++		visaction = moveaction;
++	}
++	const unsigned int nframes = visaction->getSize();
++
++	if (!_fluidMoving || visanim != _fluidAnim) {
++		_fluidAnim = visanim;
+ 		_fluidFrame = 0;
+ 		_fluidDist = 0;
+ 	}
+ 
+-	// Speed matches the original animation: average distance per animation
+-	// frame in this direction, spread over the frame's repeat ticks.
+-	int32 deltasum = 0;
+-	for (unsigned int i = 0; i < nframes; i++)
+-		deltasum += ABS(action->getFrame(dir, i)._deltaDir);
+-	const double factorlen = sqrt((double)(Direction_XFactor(dir) * Direction_XFactor(dir) +
+-										   Direction_YFactor(dir) * Direction_YFactor(dir)));
+-	const double frameLen = MAX(1.0, 4.0 * deltasum * factorlen / nframes);
+-	const double speed = frameLen / (action->getFrameRepeat() + 1);
++	// Average distance per animation frame for an action in a direction.
++	auto frameLength = [](const AnimAction *action, Direction d) {
++		int32 deltasum = 0;
++		for (unsigned int i = 0; i < action->getSize(); i++)
++			deltasum += ABS(action->getFrame(d, i)._deltaDir);
++		if (!deltasum)
++			return 32.0;
++		const double factorlen = sqrt((double)(Direction_XFactor(d) * Direction_XFactor(d) +
++											   Direction_YFactor(d) * Direction_YFactor(d)));
++		return MAX(1.0, 4.0 * deltasum * factorlen / action->getSize());
++	};
++
++	// Speed matches the original animation, spread over its frame repeat ticks.
++	const double speed = frameLength(moveaction, dir) / (moveaction->getFrameRepeat() + 1);
++	const double frameLen = frameLength(visaction, facedir);
+ 
+ 	const double inputlen = sqrt((double)(wx * wx + wy * wy));
+ 	const int32 mdx = (int32)round(wx / inputlen * speed);
+@@ -1065,21 +1114,21 @@ bool CruAvatarMoverProcess::handleFluidMovement() {
+ 		while (_fluidDist >= (int32)(frameLen * 256)) {
+ 			_fluidDist -= (int32)(frameLen * 256);
+ 			_fluidFrame = (_fluidFrame + 1) % nframes;
+-			const AnimFrame &sf = action->getFrame(facedir, _fluidFrame);
++			const AnimFrame &sf = visaction->getFrame(facedir, _fluidFrame);
+ 			if (sf._sfx) {
+ 				AudioProcess *audio = AudioProcess::get_instance();
+ 				if (audio)
+ 					audio->playSFX(sf._sfx, 0x60, avatar->getObjId(), 0);
+ 			}
+ 		}
+-		const AnimFrame &f = action->getFrame(facedir, _fluidFrame);
++		const AnimFrame &f = visaction->getFrame(facedir, _fluidFrame);
+ 		avatar->setFrame(f._frame);
+ 		if (f.is_cruflipped())
+ 			avatar->setFlag(Item::FLG_FLIPPED);
+ 		else
+ 			avatar->clearFlag(Item::FLG_FLIPPED);
+ 		avatar->setAnimFrame(_fluidFrame);
+-		avatar->setLastAnim(anim);
++		avatar->setLastAnim(visanim);
+ 		_fluidMoving = true;
+ 	} else {
+ 		// Blocked: stand facing the requested direction.
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
+index 8e41c19f..20539803 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
+@@ -53,6 +53,9 @@ public:
+ 
+ 	void clearMovementFlag(uint32 mask) override;
+ 
++	//! Analog stick input, used to aim with the right stick in fluid movement.
++	void onJoystickAxis(int axis, int position);
++
+ private:
+ 	/** Try readying or firing weapon. */
+ 	void tryAttack();
+@@ -110,6 +113,8 @@ private:
+ 	//! Mouse aiming is active once the mouse moves; keyboard turning disables it.
+ 	bool _mouseAimActive;
+ 	int32 _lastMouseX, _lastMouseY;
++	//! Right stick position (-32768..32767)
++	int32 _aimStickX, _aimStickY;
+ 	Animation::Sequence _fluidAnim;
+ 	unsigned int _fluidFrame;
+ 	//! Distance travelled since the last locomotion frame change (world units * 256)
+-- 
+2.55.0.windows.5
+

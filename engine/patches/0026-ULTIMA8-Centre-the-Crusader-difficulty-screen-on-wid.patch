@@ -1,0 +1,27 @@
+From 1ef64f58475cfa55f5d272ab9532292578591b08 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 21:34:22 +1100
+Subject: [PATCH 26/32] ULTIMA8: Centre the Crusader difficulty screen on
+ widescreen
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/ultima8/games/start_crusader_process.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/engines/ultima/ultima8/games/start_crusader_process.cpp b/engines/ultima/ultima8/games/start_crusader_process.cpp
+index 171512d4..22bbd803 100644
+--- a/engines/ultima/ultima8/games/start_crusader_process.cpp
++++ b/engines/ultima/ultima8/games/start_crusader_process.cpp
+@@ -83,6 +83,8 @@ void StartCrusaderProcess::run() {
+ 		DifficultyGump *gump = new DifficultyGump();
+ 		_initStage = StartGame;
+ 		gump->InitGump(nullptr, true);
++		// The screen is 640 wide; keep it in the middle on widescreen.
++		gump->setRelativePosition(Gump::CENTER);
+ 		return;
+ 	}
+ 
+-- 
+2.55.0.windows.5
+

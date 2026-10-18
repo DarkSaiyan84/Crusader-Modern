@@ -1,0 +1,118 @@
+From cb4daf2ce856c99628e208fa966f11f01452199f Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:32:42 +1100
+Subject: [PATCH 32/32] Present the Crusader builds as the game: no ScummVM
+ splash or titles
+
+Skip the ScummVM logo splash for Crusader, title the window with the
+game's name from the start when a game is named on the command line,
+and name the exe (Task Manager, file properties), default window title
+and error dialogs 'Crusader'. The ScummVM copyright notice is kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ backends/platform/sdl/sdl-window.cpp |  2 +-
+ backends/platform/sdl/sdl.cpp        |  2 +-
+ base/main.cpp                        |  6 ++++--
+ dists/scummvm.rc                     | 12 ++++++------
+ engines/ultima/ultima8/ultima8.cpp   |  8 ++++++++
+ 5 files changed, 20 insertions(+), 10 deletions(-)
+
+diff --git a/backends/platform/sdl/sdl-window.cpp b/backends/platform/sdl/sdl-window.cpp
+index 931fa868..f722acfc 100644
+--- a/backends/platform/sdl/sdl-window.cpp
++++ b/backends/platform/sdl/sdl-window.cpp
+@@ -38,7 +38,7 @@ static const uint32 fullscreenMask = SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_
+ 
+ SdlWindow::SdlWindow() :
+ #if SDL_VERSION_ATLEAST(2, 0, 0)
+-	_window(nullptr), _windowCaption("ScummVM"),
++	_window(nullptr), _windowCaption("Crusader"),
+ 	_lastFlags(0), _lastX(SDL_WINDOWPOS_UNDEFINED), _lastY(SDL_WINDOWPOS_UNDEFINED),
+ #endif
+ 	_inputGrabState(false), _inputLockState(false),
+diff --git a/backends/platform/sdl/sdl.cpp b/backends/platform/sdl/sdl.cpp
+index f2c4e514..bad6a11f 100644
+--- a/backends/platform/sdl/sdl.cpp
++++ b/backends/platform/sdl/sdl.cpp
+@@ -853,7 +853,7 @@ void OSystem_SDL::messageBox(LogMessageType::Type type, const char *message) {
+ 		break;
+ 	}
+ 
+-	SDL_ShowSimpleMessageBox(flags, "ScummVM", message, _window ? _window->getSDLWindow() : nullptr);
++	SDL_ShowSimpleMessageBox(flags, "Crusader", message, _window ? _window->getSDLWindow() : nullptr);
+ }
+ #endif
+ 
+diff --git a/base/main.cpp b/base/main.cpp
+index ef3997f1..11112734 100644
+--- a/base/main.cpp
++++ b/base/main.cpp
+@@ -387,8 +387,10 @@ static void setupGraphics(OSystem &system) {
+ 
+ 	system.applyBackendSettings();
+ 
+-	// Set initial window caption
+-	system.setWindowCaption(Common::U32String(gScummVMFullVersion));
++	// Set initial window caption: the game's name when one was named on the
++	// command line (so no "ScummVM" title flashes up before it starts).
++	const Common::String desc = ConfMan.getActiveDomainName().empty() ? Common::String() : ConfMan.get("description");
++	system.setWindowCaption(desc.empty() ? Common::U32String(gScummVMFullVersion) : desc.decode());
+ 
+ 	// Clear the main screen
+ 	system.fillScreen(0);
+diff --git a/dists/scummvm.rc b/dists/scummvm.rc
+index 219cfe4e..d03a786c 100644
+--- a/dists/scummvm.rc
++++ b/dists/scummvm.rc
+@@ -243,15 +243,15 @@ BEGIN
+     BEGIN
+         BLOCK "040904b0" // US English, Unicode
+         BEGIN
+-            VALUE "Comments", "Look! A three headed monkey (TM)! .. Nice use of the TM!\0"
+-            VALUE "CompanyName", "scummvm.org\0"
+-            VALUE "FileDescription", "ScummVM: A free interpreter for numerous adventure games and role-playing games\0"
++            VALUE "Comments", "Crusader engine, a modified build of ScummVM (scummvm.org), GPL v3\0"
++            VALUE "CompanyName", "Crusader Modern\0"
++            VALUE "FileDescription", "Crusader\0"
+             VALUE "FileVersion", SCUMMVM_VERSION "\0"
+-            VALUE "InternalName", "scummvm\0"
++            VALUE "InternalName", "CrusaderEngine\0"
+             VALUE "LegalCopyright", "Copyright \xA9 2001-2026 The ScummVM Team\0"
+             VALUE "LegalTrademarks", "'SCUMM', and all SCUMM games are a TM of LucasArts. Simon The Sorcerer is a TM of AdventureSoft. Beneath a Steel Sky and Broken Sword are a TM of Revolution. Flight of the Amazon Queen is a TM of John Passfield and Steve Stamatiadis. \0"
+-            VALUE "OriginalFilename", "scummvm.exe\0"
+-            VALUE "ProductName", "ScummVM\0"
++            VALUE "OriginalFilename", "CrusaderEngine.exe\0"
++            VALUE "ProductName", "Crusader\0"
+             VALUE "ProductVersion", SCUMMVM_VERSION "\0"
+         END
+     END
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index 8e26b930..6f665ce1 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -110,6 +110,9 @@
+ 
+ #define GAME_FRAME_TIME 50
+ 
++// Set once the ScummVM logo splash has been shown (engines/engine.cpp).
++extern bool splash;
++
+ namespace Ultima {
+ namespace Ultima8 {
+ 
+@@ -590,6 +593,11 @@ Common::Error Ultima8Engine::startupGame() {
+ 	if (GAME_IS_CRUSADER && ConfMan.hasKey("hd_scale"))
+ 		_renderScale = CLIP(ConfMan.getInt("hd_scale"), 1, 4);
+ 
++	// The Crusader builds present as the game itself: no ScummVM logo splash
++	// when the screen is first set up (engines/engine.cpp's splash flag).
++	if (GAME_IS_CRUSADER)
++		::splash = true;
++
+ 	int width = ConfMan.getInt("width");
+ 	int height = ConfMan.getInt("height");
+ 	Common::Error err = changeVideoMode(width, height);
+-- 
+2.55.0.windows.5
+

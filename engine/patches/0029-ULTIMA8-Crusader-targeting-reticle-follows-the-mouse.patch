@@ -1,0 +1,193 @@
+From fba9372146c747143197bb9e407854d3c1f4a33f Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 10:20:33 +1100
+Subject: [PATCH 29/32] ULTIMA8: Crusader targeting reticle follows the mouse
+ pointer in modern movement
+
+With fluid movement and mouse aiming, the reticle locks onto the target
+nearest the pointer (living NPCs first, then objects) and updates several
+times a second, instead of the nearest thing in the exact facing direction
+every 2 seconds. Classic movement and controller aiming are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../world/actors/cru_avatar_mover_process.h   |  5 +++
+ engines/ultima/ultima8/world/current_map.cpp  | 37 +++++++++++++++++++
+ engines/ultima/ultima8/world/current_map.h    |  3 ++
+ .../ultima8/world/target_reticle_process.cpp  | 36 ++++++++++++++++--
+ .../ultima8/world/target_reticle_process.h    |  4 ++
+ 5 files changed, 82 insertions(+), 3 deletions(-)
+
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
+index bd85e516..f3b54d10 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.h
+@@ -61,6 +61,11 @@ public:
+ 		return _mouseButton[0].isState(MBS_DOWN);
+ 	}
+ 
++	//! Is the player aiming with the mouse (fluid movement)
++	bool isMouseAimActive() const {
++		return _mouseAimActive;
++	}
++
+ private:
+ 	/** Try readying or firing weapon. */
+ 	void tryAttack();
+diff --git a/engines/ultima/ultima8/world/current_map.cpp b/engines/ultima/ultima8/world/current_map.cpp
+index 8723893f..2680b0b2 100644
+--- a/engines/ultima/ultima8/world/current_map.cpp
++++ b/engines/ultima/ultima8/world/current_map.cpp
+@@ -379,6 +379,43 @@ Item *CurrentMap::findBestTargetItem(int32 x, int32 y, int32 z, Direction dir, D
+ 	return bestitem;
+ }
+ 
++Item *CurrentMap::findTargetNearGumpPoint(int32 gx, int32 gy, const Point3 &camera, int32 npcRange, int32 itemRange) {
++	const uint16 controllednpc = World::get_instance()->getControlledNPCNum();
++	Item *bestnpc = nullptr, *bestitem = nullptr;
++	int32 bestnpcdist = npcRange * npcRange + 1, bestitemdist = itemRange * itemRange + 1;
++
++	for (int i = 0; i < MAP_NUM_TARGET_ITEMS; i++) {
++		if (_targets[i] == 0 || _targets[i] == controllednpc)
++			continue;
++		Item *item = getItem(_targets[i]);
++		if (!item) {
++			_targets[i] = 0;
++			continue;
++		}
++		if (item->hasFlags(Item::FLG_BROKEN) || !item->isPartlyOnScreen())
++			continue;
++		const Actor *actor = dynamic_cast<const Actor *>(item);
++		if (actor && actor->isDead())
++			continue;
++
++		// Screen position of the item's centre, as in GameMapGump::GetLocationOfItem.
++		const Point3 c = item->getCentre();
++		const int32 sx = (c.x - c.y) / 4 - (camera.x - camera.y) / 4;
++		const int32 sy = (c.x + c.y) / 8 - c.z - ((camera.x + camera.y) / 8 - camera.z);
++		const int32 dist = (sx - gx) * (sx - gx) + (sy - gy) * (sy - gy);
++		if (actor) {
++			if (dist < bestnpcdist) {
++				bestnpc = item;
++				bestnpcdist = dist;
++			}
++		} else if (dist < bestitemdist) {
++			bestitem = item;
++			bestitemdist = dist;
++		}
++	}
++	return bestnpc ? bestnpc : bestitem;
++}
++
+ 
+ void CurrentMap::removeItemFromList(Item *item, int32 oldx, int32 oldy) {
+ 	//! This might a bit too inefficient
+diff --git a/engines/ultima/ultima8/world/current_map.h b/engines/ultima/ultima8/world/current_map.h
+index f1fe4ac1..b78a9641 100644
+--- a/engines/ultima/ultima8/world/current_map.h
++++ b/engines/ultima/ultima8/world/current_map.h
+@@ -80,6 +80,9 @@ public:
+ 	void removeTargetItem(const Item *item);
+ 	//! Find the best target item in the given direction from the given start point.
+ 	Item *findBestTargetItem(int32 x, int32 y, int32 z, Direction dir, DirectionMode dirmode);
++	//! Find the target nearest a point on the game map gump (for mouse aiming):
++	//! living NPCs within npcRange pixels first, then other targets within itemRange.
++	Item *findTargetNearGumpPoint(int32 gx, int32 gy, const Point3 &camera, int32 npcRange, int32 itemRange);
+ 
+ 	//! Update the fast area for the cameras position
+ 	void updateFastArea(const Point3 &from, const Point3 &to);
+diff --git a/engines/ultima/ultima8/world/target_reticle_process.cpp b/engines/ultima/ultima8/world/target_reticle_process.cpp
+index cb43cdc7..9420af80 100644
+--- a/engines/ultima/ultima8/world/target_reticle_process.cpp
++++ b/engines/ultima/ultima8/world/target_reticle_process.cpp
+@@ -30,6 +30,11 @@
+ #include "ultima/ultima8/world/world.h"
+ #include "ultima/ultima8/world/current_map.h"
+ #include "ultima/ultima8/world/get_object.h"
++#include "ultima/ultima8/world/camera_process.h"
++#include "ultima/ultima8/world/actors/cru_avatar_mover_process.h"
++#include "ultima/ultima8/gumps/game_map_gump.h"
++#include "ultima/ultima8/kernel/mouse.h"
++#include "common/config-manager.h"
+ 
+ namespace Ultima {
+ namespace Ultima8 {
+@@ -47,6 +52,13 @@ TargetReticleProcess::TargetReticleProcess() : Process(), _reticleEnabled(true),
+ 		_reticleStyle = 3;
+ }
+ 
++bool TargetReticleProcess::isMouseAiming() const {
++	if (!GAME_IS_CRUSADER || !ConfMan.hasKey("fluid_movement") || !ConfMan.getBool("fluid_movement"))
++		return false;
++	const CruAvatarMoverProcess *mover = dynamic_cast<CruAvatarMoverProcess *>(Ultima8Engine::get_instance()->getAvatarMoverProcess());
++	return mover && mover->isMouseAimActive();
++}
++
+ TargetReticleProcess::~TargetReticleProcess() {
+ 	if (_instance == this)
+ 		_instance = nullptr;
+@@ -79,7 +91,10 @@ void TargetReticleProcess::run() {
+ 			putTargetReticleOnItem(target, true);
+ 	}
+ 
+-	if (frameno - _lastUpdate < 2 * Kernel::FRAMES_PER_SECOND) {
++	// Aiming with the mouse, the reticle follows the pointer closely; the
++	// original only looks again every 2 seconds.
++	const uint32 interval = isMouseAiming() ? 3 : 2 * Kernel::FRAMES_PER_SECOND;
++	if (frameno - _lastUpdate < interval) {
+ 		return;
+ 	}
+ 
+@@ -103,7 +118,19 @@ bool TargetReticleProcess::findTargetItem() {
+ 
+ 	Point3 pt = mainactor->getLocation();
+ 
+-	Item *item = currentmap->findBestTargetItem(pt.x, pt.y, pt.z, dir, dirmode_16dirs);
++	Item *item = nullptr;
++	GameMapGump *gmg = Ultima8Engine::get_instance()->getGameMapGump();
++	_mouseTargeted = isMouseAiming() && gmg;
++	if (_mouseTargeted) {
++		// Modern controls aim at the mouse pointer: target what's under it,
++		// preferring enemies to objects like barrels.
++		int32 mx, my;
++		Mouse::get_instance()->getMouseCoords(mx, my);
++		gmg->ScreenSpaceToGump(mx, my);
++		item = currentmap->findTargetNearGumpPoint(mx, my, CameraProcess::GetCameraLocation(), 70, 40);
++	} else {
++		item = currentmap->findBestTargetItem(pt.x, pt.y, pt.z, dir, dirmode_16dirs);
++	}
+ 
+ 	if (item && item->getObjId() != _lastTargetItem) {
+ 		Item *lastItem = getItem(_lastTargetItem);
+@@ -171,7 +198,10 @@ void TargetReticleProcess::itemMoved(Item *item) {
+ 	SpriteProcess *spriteproc = dynamic_cast<SpriteProcess *>(Kernel::get_instance()->getProcess(_reticleSpriteProcess));
+ 
+ 	if (spriteproc) {
+-		if (actordir != _lastTargetDir || dirtoitem != _lastTargetDir) {
++		if (_mouseTargeted) {
++			// Stays on a moving target; the pointer decides when it changes.
++			spriteproc->move(pt.x, pt.y, pt.z - 8);
++		} else if (actordir != _lastTargetDir || dirtoitem != _lastTargetDir) {
+ 			spriteproc->terminate();
+ 			_reticleSpriteProcess = 0;
+ 			clearSprite();
+diff --git a/engines/ultima/ultima8/world/target_reticle_process.h b/engines/ultima/ultima8/world/target_reticle_process.h
+index 86000bda..52dbf688 100644
+--- a/engines/ultima/ultima8/world/target_reticle_process.h
++++ b/engines/ultima/ultima8/world/target_reticle_process.h
+@@ -71,8 +71,12 @@ private:
+ 	bool findTargetItem();
+ 	void putTargetReticleOnItem(Item *, bool last_frame);
+ 	void clearSprite();
++	//! Modern controls with the mouse aiming: the reticle follows the pointer.
++	bool isMouseAiming() const;
+ 
+ 	bool _reticleEnabled;
++	//! The current target was picked from the mouse pointer (not saved)
++	bool _mouseTargeted = false;
+ 	int32 _lastUpdate;
+ 	uint16 _reticleSpriteProcess;
+ 	Direction _lastTargetDir;
+-- 
+2.55.0.windows.5
+

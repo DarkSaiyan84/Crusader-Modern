@@ -1,0 +1,102 @@
+From 19ee0b17cd36050116342adefd3d116419c23459 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 10:37:10 +1100
+Subject: [PATCH 30/32] ULTIMA8: Place the mouse-aimed Crusader reticle on the
+ middle of the target as drawn
+
+The 3D centre estimate puts the marker near people's feet. Picking and
+placing now use the middle of the item's current frame on screen.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/ultima8/world/current_map.cpp      |  5 +++--
+ engines/ultima/ultima8/world/item.cpp             | 15 +++++++++++++++
+ engines/ultima/ultima8/world/item.h               |  4 ++++
+ .../ultima8/world/target_reticle_process.cpp      |  7 ++++++-
+ 4 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/engines/ultima/ultima8/world/current_map.cpp b/engines/ultima/ultima8/world/current_map.cpp
+index 2680b0b2..322d9644 100644
+--- a/engines/ultima/ultima8/world/current_map.cpp
++++ b/engines/ultima/ultima8/world/current_map.cpp
+@@ -398,8 +398,9 @@ Item *CurrentMap::findTargetNearGumpPoint(int32 gx, int32 gy, const Point3 &came
+ 		if (actor && actor->isDead())
+ 			continue;
+ 
+-		// Screen position of the item's centre, as in GameMapGump::GetLocationOfItem.
+-		const Point3 c = item->getCentre();
++		// Screen position of the middle of the item as drawn, as in
++		// GameMapGump::GetLocationOfItem.
++		const Point3 c = item->getVisualCentre();
+ 		const int32 sx = (c.x - c.y) / 4 - (camera.x - camera.y) / 4;
+ 		const int32 sy = (c.x + c.y) / 8 - c.z - ((camera.x + camera.y) / 8 - camera.z);
+ 		const int32 dist = (sx - gx) * (sx - gx) + (sy - gy) * (sy - gy);
+diff --git a/engines/ultima/ultima8/world/item.cpp b/engines/ultima/ultima8/world/item.cpp
+index 44581f85..219389f6 100644
+--- a/engines/ultima/ultima8/world/item.cpp
++++ b/engines/ultima/ultima8/world/item.cpp
+@@ -474,6 +474,21 @@ Point3 Item::getCentre() const {
+ 	return pt;
+ }
+ 
++Point3 Item::getVisualCentre() const {
++	const Shape *shape = getShapeObject();
++	const ShapeFrame *frame = shape ? shape->getFrame(_frame) : nullptr;
++	if (!frame)
++		return getCentre();
++
++	// The frame is drawn with its (xoff, yoff) at the item's screen position.
++	// Screen y rises one pixel per z unit; screen x moves half a pixel per
++	// x unit when x and y change in opposite directions (keeping screen y).
++	const int32 cy = frame->_yoff - frame->_height / 2;
++	const int32 cx = (_flags & FLG_FLIPPED) ? frame->_xoff + 1 - frame->_width / 2
++											: frame->_width / 2 - frame->_xoff;
++	return Point3(_x + 2 * cx, _y - 2 * cx, _z + cy);
++}
++
+ Box Item::getWorldBox() const {
+ 	int32 xd, yd, zd;
+ 	getFootpadWorld(xd, yd, zd);
+diff --git a/engines/ultima/ultima8/world/item.h b/engines/ultima/ultima8/world/item.h
+index 3e4d7474..29b133ab 100644
+--- a/engines/ultima/ultima8/world/item.h
++++ b/engines/ultima/ultima8/world/item.h
+@@ -130,6 +130,10 @@ public:
+ 	//! is contained or equipped.
+ 	Point3 getCentre() const;
+ 
++	//! Get a world point that is drawn at the middle of the Item's current
++	//! frame on screen (falls back to getCentre without a frame).
++	Point3 getVisualCentre() const;
++
+ 	//! Get the size of this item's 3D bounding box, in world coordinates.
+ 	inline void getFootpadWorld(int32 &x, int32 &y, int32 &z) const;
+ 
+diff --git a/engines/ultima/ultima8/world/target_reticle_process.cpp b/engines/ultima/ultima8/world/target_reticle_process.cpp
+index 9420af80..298afe21 100644
+--- a/engines/ultima/ultima8/world/target_reticle_process.cpp
++++ b/engines/ultima/ultima8/world/target_reticle_process.cpp
+@@ -163,6 +163,10 @@ void TargetReticleProcess::putTargetReticleOnItem(Item *item, bool only_last_fra
+ 	// hacked a little lower.
+ 	Point3 pt = item->getCentre();
+ 	pt.z -= 8;
++	// Aiming with the mouse: on the middle of what the player sees (the
++	// estimate above lands near the feet of people).
++	if (_mouseTargeted)
++		pt = item->getVisualCentre();
+ 
+ 	Process *p;
+ 	const int first_frame = _reticleStyle * 6;
+@@ -200,7 +204,8 @@ void TargetReticleProcess::itemMoved(Item *item) {
+ 	if (spriteproc) {
+ 		if (_mouseTargeted) {
+ 			// Stays on a moving target; the pointer decides when it changes.
+-			spriteproc->move(pt.x, pt.y, pt.z - 8);
++			const Point3 vc = item->getVisualCentre();
++			spriteproc->move(vc.x, vc.y, vc.z);
+ 		} else if (actordir != _lastTargetDir || dirtoitem != _lastTargetDir) {
+ 			spriteproc->terminate();
+ 			_reticleSpriteProcess = 0;
+-- 
+2.55.0.windows.5
+

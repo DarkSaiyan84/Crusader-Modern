@@ -1,0 +1,1067 @@
+From d302f511e9c2558d78cf78fabb08769bbcde3249 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 16:56:48 +1100
+Subject: [PATCH 04/32] ULTIMA8: Add render scale and HD replacement shapes for
+ Crusader
+
+- New hd_scale setting: the screen surface is drawn at a multiple of the
+  game resolution while all game and gump code keeps logical coordinates.
+  RenderSurface scales fills, lines and blits, and paints shapes from
+  cached nearest-neighbour scaled frames, so palettes, translucency,
+  highlights and invisibility keep working unchanged.
+- HDShapeCache loads replacement frames from hdshapes/<shape>_<frame>.png
+  (RGBA, 2x). Plain Paint() uses them when the shape uses the game
+  palette; palette transforms (fades, damage flash) are applied to HD
+  pixels so they match the rest of the scene.
+- Mouse input and the cursor are scaled to match.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/module.mk                      |   1 +
+ engines/ultima/ultima8/gfx/hd_shape_cache.cpp | 110 +++++
+ engines/ultima/ultima8/gfx/hd_shape_cache.h   |  75 ++++
+ engines/ultima/ultima8/gfx/render_surface.cpp | 382 +++++++++++++++---
+ engines/ultima/ultima8/gfx/render_surface.h   |  22 +-
+ engines/ultima/ultima8/kernel/mouse.cpp       |  18 +-
+ engines/ultima/ultima8/misc/autotest.cpp      |  10 +-
+ engines/ultima/ultima8/ultima8.cpp            |  23 +-
+ engines/ultima/ultima8/ultima8.h              |   6 +
+ 9 files changed, 577 insertions(+), 70 deletions(-)
+ create mode 100644 engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+ create mode 100644 engines/ultima/ultima8/gfx/hd_shape_cache.h
+
+diff --git a/engines/ultima/module.mk b/engines/ultima/module.mk
+index f0f66adf..3b15b2b4 100644
+--- a/engines/ultima/module.mk
++++ b/engines/ultima/module.mk
+@@ -458,6 +458,7 @@ MODULE_OBJS += \
+ 	ultima8/gfx/frame_id.o \
+ 	ultima8/gfx/fade_to_modal_process.o \
+ 	ultima8/gfx/gump_shape_archive.o \
++	ultima8/gfx/hd_shape_cache.o \
+ 	ultima8/gfx/inverter_process.o \
+ 	ultima8/gfx/main_shape_archive.o \
+ 	ultima8/gfx/palette.o \
+diff --git a/engines/ultima/ultima8/gfx/hd_shape_cache.cpp b/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+new file mode 100644
+index 00000000..19a07b7c
+--- /dev/null
++++ b/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+@@ -0,0 +1,110 @@
++/* ScummVM - Graphic Adventure Engine
++ *
++ * ScummVM is the legal property of its developers, whose names
++ * are too numerous to list here. Please refer to the COPYRIGHT
++ * file distributed with this source distribution.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "ultima/ultima8/gfx/hd_shape_cache.h"
++#include "ultima/ultima8/games/game_data.h"
++#include "common/archive.h"
++#include "common/file.h"
++#include "graphics/surface.h"
++#include "image/png.h"
++
++namespace Ultima {
++namespace Ultima8 {
++
++HDShapeCache *HDShapeCache::_instance = nullptr;
++
++// Decoded frames kept in memory before the cache is flushed.
++static const uint32 HD_CACHE_LIMIT = 512 * 1024 * 1024;
++
++static inline uint32 hdKey(uint32 shapenum, uint32 framenum) {
++	return (shapenum << 16) | (framenum & 0xFFFF);
++}
++
++HDShapeCache::HDShapeCache() : _loadedBytes(0) {
++	Common::ArchiveMemberList files;
++	SearchMan.listMatchingMembers(files, "hdshapes/*.png", true);
++	for (const auto &f : files) {
++		const Common::String name = f->getFileName();
++		uint shapenum, framenum;
++		if (sscanf(name.c_str(), "%u_%u.png", &shapenum, &framenum) == 2)
++			_available[hdKey(shapenum, framenum)] = true;
++	}
++	debug(1, "HDShapeCache: %u high resolution frames available", _available.size());
++}
++
++HDShapeCache::~HDShapeCache() {
++	clear();
++}
++
++HDShapeCache *HDShapeCache::get_instance() {
++	if (!_instance)
++		_instance = new HDShapeCache();
++	return _instance;
++}
++
++void HDShapeCache::destroyInstance() {
++	delete _instance;
++	_instance = nullptr;
++}
++
++void HDShapeCache::clear() {
++	for (auto &entry : _loaded) {
++		if (entry._value) {
++			entry._value->free();
++			delete entry._value;
++		}
++	}
++	_loaded.clear();
++	_loadedBytes = 0;
++}
++
++const Graphics::Surface *HDShapeCache::getFrame(uint16 flexId, uint32 shapenum, uint32 framenum) {
++	if (flexId != GameData::MAINSHAPES)
++		return nullptr;
++
++	const uint32 key = hdKey(shapenum, framenum);
++	if (!_available.contains(key))
++		return nullptr;
++
++	SurfaceMap::iterator it = _loaded.find(key);
++	if (it != _loaded.end())
++		return it->_value;
++
++	if (_loadedBytes > HD_CACHE_LIMIT)
++		clear();
++
++	Graphics::Surface *result = nullptr;
++	Common::File f;
++	Image::PNGDecoder png;
++	const Common::String filename = Common::String::format("hdshapes/%04u_%04u.png", shapenum, framenum);
++	if (f.open(Common::Path(filename)) && png.loadStream(f) && png.getSurface()) {
++		result = png.getSurface()->convertTo(Graphics::PixelFormat::createFormatARGB32());
++		_loadedBytes += result->w * result->h * 4;
++	} else {
++		warning("HDShapeCache: could not load %s", filename.c_str());
++		_available.erase(key);
++	}
++	_loaded[key] = result;
++	return result;
++}
++
++} // End of namespace Ultima8
++} // End of namespace Ultima
+diff --git a/engines/ultima/ultima8/gfx/hd_shape_cache.h b/engines/ultima/ultima8/gfx/hd_shape_cache.h
+new file mode 100644
+index 00000000..d75db8b5
+--- /dev/null
++++ b/engines/ultima/ultima8/gfx/hd_shape_cache.h
+@@ -0,0 +1,75 @@
++/* ScummVM - Graphic Adventure Engine
++ *
++ * ScummVM is the legal property of its developers, whose names
++ * are too numerous to list here. Please refer to the COPYRIGHT
++ * file distributed with this source distribution.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#ifndef ULTIMA8_GFX_HD_SHAPE_CACHE_H
++#define ULTIMA8_GFX_HD_SHAPE_CACHE_H
++
++#include "common/hashmap.h"
++#include "common/scummsys.h"
++
++namespace Graphics {
++struct Surface;
++}
++
++namespace Ultima {
++namespace Ultima8 {
++
++/**
++ * Replacement high resolution artwork for shapes.
++ *
++ * Frames are PNG files (RGBA, HD_SCALE times the original size, same anchor
++ * point scaled) in the game data directory:
++ *   hdshapes/<shape>_<frame>.png   (4-digit, zero padded; main shapes only)
++ *
++ * The directory is indexed once, frames are decoded on first use and kept in
++ * a size-limited cache.
++ */
++class HDShapeCache {
++public:
++	static const int HD_SCALE = 2;
++
++	HDShapeCache();
++	~HDShapeCache();
++
++	static HDShapeCache *get_instance();
++	static void destroyInstance();
++
++	//! Returns the HD frame as an ARGB8888 surface, or nullptr if none exists.
++	const Graphics::Surface *getFrame(uint16 flexId, uint32 shapenum, uint32 framenum);
++
++	bool hasAny() const { return !_available.empty(); }
++
++private:
++	void clear();
++
++	static HDShapeCache *_instance;
++
++	typedef Common::HashMap<uint32, bool> AvailableMap;
++	typedef Common::HashMap<uint32, Graphics::Surface *> SurfaceMap;
++	AvailableMap _available;
++	SurfaceMap _loaded;
++	uint32 _loadedBytes;
++};
++
++} // End of namespace Ultima8
++} // End of namespace Ultima
++
++#endif
+diff --git a/engines/ultima/ultima8/gfx/render_surface.cpp b/engines/ultima/ultima8/gfx/render_surface.cpp
+index baa70a19..f94b7755 100644
+--- a/engines/ultima/ultima8/gfx/render_surface.cpp
++++ b/engines/ultima/ultima8/gfx/render_surface.cpp
+@@ -24,6 +24,9 @@
+ #include "ultima/ultima8/gfx/shape.h"
+ #include "ultima/ultima8/gfx/shape_frame.h"
+ #include "ultima/ultima8/gfx/texture.h"
++#include "ultima/ultima8/gfx/hd_shape_cache.h"
++#include "ultima/ultima8/gfx/palette_manager.h"
++#include "common/hashmap.h"
+ #include "graphics/blit.h"
+ 
+ namespace Ultima {
+@@ -32,7 +35,7 @@ namespace Ultima8 {
+ RenderSurface::RenderSurface(int width, int height, const Graphics::PixelFormat &format) :
+ 		_pixels(nullptr), _ox(0), _oy(0), _pitch(0),
+ 		_flipped(false), _clipWindow(0, 0, 0, 0), _lockCount(0),
+-		_disposeAfterUse(DisposeAfterUse::YES) {
++		_disposeAfterUse(DisposeAfterUse::YES), _scale(1) {
+ 
+ 	_surface = new Graphics::ManagedSurface(width, height, format);
+ 	_clipWindow.setWidth(_surface->w);
+@@ -41,17 +44,40 @@ RenderSurface::RenderSurface(int width, int height, const Graphics::PixelFormat
+ 	SetPixelsPointer();
+ }
+ 
+-RenderSurface::RenderSurface(Graphics::ManagedSurface *s, DisposeAfterUse::Flag disposeAfterUse) :
++RenderSurface::RenderSurface(Graphics::ManagedSurface *s, DisposeAfterUse::Flag disposeAfterUse, int scale) :
+ 		_pixels(nullptr), _ox(0), _oy(0), _pitch(0),
+ 		_flipped(false), _clipWindow(0, 0, 0, 0), _lockCount(0),
+-		_surface(s), _disposeAfterUse(disposeAfterUse) {
++		_surface(s), _disposeAfterUse(disposeAfterUse), _scale(MAX(1, scale)) {
+ 
+-	_clipWindow.setWidth(_surface->w);
+-	_clipWindow.setHeight(_surface->h);
++	_clipWindow.setWidth(_surface->w / _scale);
++	_clipWindow.setHeight(_surface->h / _scale);
+ 
+ 	SetPixelsPointer();
+ }
+ 
++Common::Rect RenderSurface::physClip() const {
++	return Common::Rect(_clipWindow.left * _scale, _clipWindow.top * _scale,
++						_clipWindow.right * _scale, _clipWindow.bottom * _scale);
++}
++
++const Graphics::ManagedSurface &RenderSurface::scaleBlitSource(const Graphics::Surface &src, const Common::Rect &srcRect) {
++	const int w = srcRect.width(), h = srcRect.height();
++	const int bpp = src.format.bytesPerPixel;
++	if (_scaleTemp.w != w * _scale || _scaleTemp.h != h * _scale || _scaleTemp.format != src.format)
++		_scaleTemp.create(w * _scale, h * _scale, src.format);
++	for (int y = 0; y < h; y++) {
++		const byte *srow = static_cast<const byte *>(src.getBasePtr(srcRect.left, srcRect.top + y));
++		for (int sy = 0; sy < _scale; sy++) {
++			byte *drow = static_cast<byte *>(_scaleTemp.getBasePtr(0, y * _scale + sy));
++			for (int x = 0; x < w; x++) {
++				for (int sx = 0; sx < _scale; sx++)
++					memcpy(drow + (x * _scale + sx) * bpp, srow + x * bpp, bpp);
++			}
++		}
++	}
++	return _scaleTemp;
++}
++
+ //
+ // RenderSurface::~RenderSurface()
+ //
+@@ -64,11 +90,11 @@ RenderSurface::~RenderSurface() {
+ 
+ void RenderSurface::SetPixelsPointer()
+ {
+-	_pixels = static_cast<uint8 *>(_surface->getBasePtr(_ox, _oy));
++	_pixels = static_cast<uint8 *>(_surface->getBasePtr(_ox * _scale, _oy * _scale));
+ 	_pitch = _surface->pitch;
+ 
+ 	if (_flipped) {
+-		_pixels = static_cast<uint8 *>(_surface->getBasePtr(_ox, _surface->h - 1 - _oy));
++		_pixels = static_cast<uint8 *>(_surface->getBasePtr(_ox * _scale, _surface->h - 1 - _oy * _scale));
+ 		_pitch = -_pitch;
+ 	}
+ 
+@@ -128,8 +154,8 @@ bool RenderSurface::EndPainting() {
+ Common::Rect32 RenderSurface::getSurfaceDims() const {
+ 	Common::Rect32 r;
+ 	r.moveTo(_ox, _oy);
+-	r.setWidth(_surface->w);
+-	r.setHeight(_surface->h);
++	r.setWidth(_surface->w / _scale);
++	r.setHeight(_surface->h / _scale);
+ 	return r;
+ }
+ 
+@@ -180,7 +206,7 @@ Common::Rect32 RenderSurface::getClippingRect() const {
+ void RenderSurface::setClippingRect(const Common::Rect32 &r) {
+ 	// What we need to do is to clip the clipping rect to the phyiscal screen
+ 	_clipWindow = Common::Rect(r.left, r.top, r.right, r.bottom);
+-	_clipWindow.clip(Common::Rect(-_ox, -_oy, -_ox + _surface->w, -_oy + _surface->h));
++	_clipWindow.clip(Common::Rect(-_ox, -_oy, -_ox + _surface->w / _scale, -_oy + _surface->h / _scale));
+ }
+ 
+ //
+@@ -203,30 +229,35 @@ bool RenderSurface::IsFlipped() const {
+ 	return _flipped;
+ }
+ 
+-void RenderSurface::fillRect(const Common::Rect32 &r, uint32 color) {
++// Clip a logical rect, then convert it to physical surface coordinates.
++static Common::Rect clipToPhysical(const Common::Rect32 &r, const Common::Rect &clip, int32 ox, int32 oy, int scale) {
+ 	Common::Rect rect(r.left, r.top, r.right, r.bottom);
+-	rect.clip(_clipWindow);
+-	rect.translate(_ox, _oy);
+-	_surface->fillRect(rect, color);
++	rect.clip(clip);
++	rect.translate(ox, oy);
++	return Common::Rect(rect.left * scale, rect.top * scale, rect.right * scale, rect.bottom * scale);
++}
++
++void RenderSurface::fillRect(const Common::Rect32 &r, uint32 color) {
++	_surface->fillRect(clipToPhysical(r, _clipWindow, _ox, _oy, _scale), color);
+ }
+ 
+ void RenderSurface::frameRect(const Common::Rect32& r, uint32 color) {
+-	Common::Rect rect(r.left, r.top, r.right, r.bottom);
+-	rect.clip(_clipWindow);
+-	rect.translate(_ox, _oy);
+-	_surface->frameRect(rect, color);
++	const Common::Rect rect = clipToPhysical(r, _clipWindow, _ox, _oy, _scale);
++	for (int i = 0; i < _scale; i++)
++		_surface->frameRect(Common::Rect(rect.left + i, rect.top + i, rect.right - i, rect.bottom - i), color);
+ }
+ 
+ void RenderSurface::drawLine(int32 sx, int32 sy, int32 ex, int32 ey, uint32 color) {
+-	_surface->drawLine(sx + _ox, sy + _oy, ex + _ox, ey + _oy, color);
++	if (_scale == 1)
++		_surface->drawLine(sx + _ox, sy + _oy, ex + _ox, ey + _oy, color);
++	else
++		_surface->drawThickLine((sx + _ox) * _scale, (sy + _oy) * _scale, (ex + _ox) * _scale, (ey + _oy) * _scale,
++								_scale, _scale, color);
+ }
+ 
+ void RenderSurface::fill32(uint32 rgb, const Common::Rect32 &r) {
+-	Common::Rect rect(r.left, r.top, r.right, r.bottom);
+-	rect.clip(_clipWindow);
+-	rect.translate(_ox, _oy);
+ 	rgb = _surface->format.RGBToColor(TEX32_R(rgb), TEX32_G(rgb), TEX32_B(rgb));
+-	_surface->fillRect(rect, rgb);
++	_surface->fillRect(clipToPhysical(r, _clipWindow, _ox, _oy, _scale), rgb);
+ }
+ 
+ namespace {
+@@ -281,6 +312,8 @@ void RenderSurface::fillBlended(uint32 rgba, const Common::Rect32 &r) {
+ 
+ 	Common::Rect rect(r.left, r.top, r.right, r.bottom);
+ 	rect.clip(_clipWindow);
++	// _pixels already points at the origin, so only scale (no translate)
++	rect = Common::Rect(rect.left * _scale, rect.top * _scale, rect.right * _scale, rect.bottom * _scale);
+ 
+ 	if (_surface->format.bytesPerPixel == 4)
+ 		fillBlendedLogic<uint32>(_pixels, _pitch, rgba, rect, _surface->format);
+@@ -289,16 +322,13 @@ void RenderSurface::fillBlended(uint32 rgba, const Common::Rect32 &r) {
+ }
+ 
+ void RenderSurface::frameRect32(uint32 rgb, const Common::Rect32 &r) {
+-	Common::Rect rect(r.left, r.top, r.right, r.bottom);
+-	rect.clip(_clipWindow);
+-	rect.translate(_ox, _oy);
+ 	rgb = _surface->format.RGBToColor(TEX32_R(rgb), TEX32_G(rgb), TEX32_B(rgb));
+-	_surface->frameRect(rect, rgb);
++	frameRect(r, rgb);
+ }
+ 
+ void RenderSurface::drawLine32(uint32 rgb, int32 sx, int32 sy, int32 ex, int32 ey) {
+ 	rgb = _surface->format.RGBToColor(TEX32_R(rgb), TEX32_G(rgb), TEX32_B(rgb));
+-	_surface->drawLine(sx + _ox, sy + _oy, ex + _ox, ey + _oy, rgb);
++	drawLine(sx, sy, ex, ey, rgb);
+ }
+ 
+ //
+@@ -306,7 +336,32 @@ void RenderSurface::drawLine32(uint32 rgb, int32 sx, int32 sy, int32 ex, int32 e
+ //
+ // Desc: Blit a region from a Texture (Alpha == 0 -> skipped)
+ //
++// Copy palette and transparency settings so a scaled copy blits like the original.
++static void copyBlitSettings(const Graphics::ManagedSurface &src, Graphics::ManagedSurface &dst) {
++	if (src.format.isCLUT8() && src.hasPalette()) {
++		byte pal[768];
++		src.grabPalette(pal, 0, 256);
++		dst.setPalette(pal, 0, 256);
++	}
++	if (src.hasTransparentColor())
++		dst.setTransparentColor(src.getTransparentColor());
++	else
++		dst.clearTransparentColor();
++}
++
+ void RenderSurface::Blit(const Graphics::ManagedSurface &src, const Common::Rect &srcRect, int32 dx, int32 dy, bool alpha_blend) {
++	if (_scale > 1) {
++		scaleBlitSource(src.rawSurface(), srcRect);
++		copyBlitSettings(src, _scaleTemp);
++		Common::Point dpoint((_ox + dx) * _scale, (_oy + dy) * _scale);
++		Common::Rect r(_scaleTemp.w, _scaleTemp.h);
++		if (alpha_blend)
++			_surface->transBlitFrom(_scaleTemp, r, dpoint);
++		else
++			_surface->blitFrom(_scaleTemp, r, dpoint);
++		return;
++	}
++
+ 	Common::Point dpoint = Common::Point(_ox + dx, _oy + dy);
+ 	if (alpha_blend) {
+ 		_surface->transBlitFrom(src, srcRect, dpoint);
+@@ -316,6 +371,13 @@ void RenderSurface::Blit(const Graphics::ManagedSurface &src, const Common::Rect
+ }
+ 
+ void RenderSurface::CrossKeyBlitMap(const Graphics::Surface& src, const Common::Rect& srcRect, int32 dx, int32 dy, const uint32* map, const uint32 key) {
++	if (_scale > 1) {
++		const Graphics::ManagedSurface &tmp = scaleBlitSource(src, srcRect);
++		byte *dstPixels = reinterpret_cast<byte *>(_surface->getBasePtr((_ox + dx) * _scale, (_oy + dy) * _scale));
++		Graphics::crossKeyBlitMap(dstPixels, reinterpret_cast<const byte *>(tmp.getPixels()), _surface->pitch, tmp.pitch,
++								  tmp.w, tmp.h, _surface->format.bytesPerPixel, map, key);
++		return;
++	}
+ 	byte *dstPixels = reinterpret_cast<byte *>(_surface->getBasePtr(_ox + dx, _oy + dy));
+ 	const byte *srcPixels = reinterpret_cast<const byte *>(src.getBasePtr(srcRect.left, srcRect.top));
+ 	Graphics::crossKeyBlitMap(dstPixels, srcPixels, _surface->pitch, src.pitch, srcRect.width(), srcRect.height(), _surface->format.bytesPerPixel, map, key);
+@@ -429,29 +491,43 @@ void inline fadedBlitLogic(uint8 *pixels, int32 pitch,
+ //
+ // Desc: Blit a region from a Texture (Alpha == 0 -> skipped)
+ //
+-void RenderSurface::FadedBlit(const Graphics::ManagedSurface &src, const Common::Rect &srcRect, int32 dx, int32 dy, uint32 col32, bool alpha_blend) {
++void RenderSurface::FadedBlit(const Graphics::ManagedSurface &src_, const Common::Rect &srcRect_, int32 dx, int32 dy, uint32 col32, bool alpha_blend) {
++	const Graphics::ManagedSurface *srcp = &src_;
++	Common::Rect srcRect = srcRect_;
++	Common::Rect clipWindow = _clipWindow;
++	if (_scale > 1) {
++		scaleBlitSource(src_.rawSurface(), srcRect_);
++		copyBlitSettings(src_, _scaleTemp);
++		srcp = &_scaleTemp;
++		srcRect = Common::Rect(_scaleTemp.w, _scaleTemp.h);
++		dx *= _scale;
++		dy *= _scale;
++		clipWindow = physClip();
++	}
++	const Graphics::ManagedSurface &src = *srcp;
++
+ 	if (_surface->format.bytesPerPixel == 4) {
+ 		if (src.format.bytesPerPixel == 4) {
+-			fadedBlitLogic<uint32, uint32>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			fadedBlitLogic<uint32, uint32>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		}
+ 		else if (src.format.bytesPerPixel == 2) {
+-			fadedBlitLogic<uint32, uint16>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			fadedBlitLogic<uint32, uint16>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		}
+ 		else if (src.format.isCLUT8()) {
+-			fadedBlitLogic<uint32, uint8>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			fadedBlitLogic<uint32, uint8>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		}
+ 		else {
+ 			error("FadedBlit not supported from %s to %s", src.format.toString().c_str(), _surface->format.toString().c_str());
+ 		}
+ 	} else if (_surface->format.bytesPerPixel == 2) {
+ 		if (src.format.bytesPerPixel == 4) {
+-			fadedBlitLogic<uint16, uint32>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			fadedBlitLogic<uint16, uint32>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		}
+ 		else if (src.format.bytesPerPixel == 2) {
+-			fadedBlitLogic<uint16, uint16>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			fadedBlitLogic<uint16, uint16>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		}
+ 		else if (src.format.isCLUT8()) {
+-			fadedBlitLogic<uint16, uint8>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			fadedBlitLogic<uint16, uint8>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		}
+ 		else {
+ 			error("FadedBlit not supported from %s to %s", src.format.toString().c_str(), _surface->format.toString().c_str());
+@@ -573,24 +649,38 @@ void inline maskedBlitLogic(uint8 *pixels, int32 pitch,
+ // Desc Blit a region from a Texture with a Colour blend masked based on DestAlpha (AlphaTex == 0 || AlphaDest == 0 -> skipped. AlphaCol32 -> Blend Factors)
+ //
+ //
+-void RenderSurface::MaskedBlit(const Graphics::ManagedSurface &src, const Common::Rect &srcRect, int32 dx, int32 dy, uint32 col32, bool alpha_blend) {
++void RenderSurface::MaskedBlit(const Graphics::ManagedSurface &src_, const Common::Rect &srcRect_, int32 dx, int32 dy, uint32 col32, bool alpha_blend) {
++	const Graphics::ManagedSurface *srcp = &src_;
++	Common::Rect srcRect = srcRect_;
++	Common::Rect clipWindow = _clipWindow;
++	if (_scale > 1) {
++		scaleBlitSource(src_.rawSurface(), srcRect_);
++		copyBlitSettings(src_, _scaleTemp);
++		srcp = &_scaleTemp;
++		srcRect = Common::Rect(_scaleTemp.w, _scaleTemp.h);
++		dx *= _scale;
++		dy *= _scale;
++		clipWindow = physClip();
++	}
++	const Graphics::ManagedSurface &src = *srcp;
++
+ 	if (_surface->format.bytesPerPixel == 4) {
+ 		if (src.format.bytesPerPixel == 4) {
+-			maskedBlitLogic<uint32, uint32>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			maskedBlitLogic<uint32, uint32>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		} else if (src.format.bytesPerPixel == 2) {
+-			maskedBlitLogic<uint32, uint16>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			maskedBlitLogic<uint32, uint16>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		} else if (src.format.isCLUT8()) {
+-			maskedBlitLogic<uint32, uint8>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			maskedBlitLogic<uint32, uint8>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		} else {
+ 			error("MaskedBlit not supported from %s to %s", src.format.toString().c_str(), _surface->format.toString().c_str());
+ 		}
+ 	} else if (_surface->format.bytesPerPixel == 2) {
+ 		if (src.format.bytesPerPixel == 4) {
+-			maskedBlitLogic<uint16, uint32>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			maskedBlitLogic<uint16, uint32>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		} else if (src.format.bytesPerPixel == 2) {
+-			maskedBlitLogic<uint16, uint16>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			maskedBlitLogic<uint16, uint16>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		} else if (src.format.isCLUT8()) {
+-			maskedBlitLogic<uint16, uint8>(_pixels, _pitch, _clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
++			maskedBlitLogic<uint16, uint8>(_pixels, _pitch, clipWindow, _surface->format, src, srcRect, dx, dy, col32, alpha_blend);
+ 		} else {
+ 			error("MaskedBlit not supported from %s to %s", src.format.toString().c_str(), _surface->format.toString().c_str());
+ 		}
+@@ -601,11 +691,143 @@ void RenderSurface::MaskedBlit(const Graphics::ManagedSurface &src, const Common
+ 
+ namespace {
+ 
++// Source pixels for the paint templates: either a shape frame as-is, or a
++// copy scaled up for a scaled render surface.
++struct FrameSrc {
++	const Graphics::Surface *_surf;
++	int16 _xoff, _yoff;
++	uint8 _keycolor;
++	const Graphics::Surface &getSurface() const { return *_surf; }
++};
++
++// Nearest-neighbour scaled copies of shape frames, for scaled render surfaces.
++struct ScaledFrame {
++	Graphics::Surface *_surf;
++	const void *_srcPixels;
++	int _scale;
++};
++struct ShapeFramePtrHash {
++	uint operator()(const ShapeFrame *p) const {
++		const uintptr v = reinterpret_cast<uintptr>(p);
++		return static_cast<uint>(v ^ (v >> 32) ^ (v >> 4));
++	}
++};
++typedef Common::HashMap<const ShapeFrame *, ScaledFrame, ShapeFramePtrHash> ScaledFrameMap;
++static ScaledFrameMap *_scaledFrames = nullptr;
++static uint32 _scaledFrameBytes = 0;
++static const uint32 SCALED_FRAME_LIMIT = 256 * 1024 * 1024;
++
++static void clearScaledFrames() {
++	for (auto &entry : *_scaledFrames) {
++		entry._value._surf->free();
++		delete entry._value._surf;
++	}
++	_scaledFrames->clear();
++	_scaledFrameBytes = 0;
++}
++
++static const Graphics::Surface *getScaledFrame(const ShapeFrame *frame, int scale) {
++	if (!_scaledFrames)
++		_scaledFrames = new ScaledFrameMap();
++
++	const Graphics::Surface &src = frame->getSurface();
++	ScaledFrameMap::iterator it = _scaledFrames->find(frame);
++	if (it != _scaledFrames->end()) {
++		// The frame pointer may have been reused for another frame: check it.
++		if (it->_value._srcPixels == src.getPixels() && it->_value._scale == scale &&
++			it->_value._surf->w == src.w * scale && it->_value._surf->h == src.h * scale)
++			return it->_value._surf;
++		it->_value._surf->free();
++		delete it->_value._surf;
++		_scaledFrames->erase(it);
++	}
++
++	if (_scaledFrameBytes > SCALED_FRAME_LIMIT)
++		clearScaledFrames();
++
++	Graphics::Surface *scaled = new Graphics::Surface();
++	scaled->create(src.w * scale, src.h * scale, src.format);
++	for (int y = 0; y < src.h; y++) {
++		const uint8 *srow = static_cast<const uint8 *>(src.getBasePtr(0, y));
++		for (int sy = 0; sy < scale; sy++) {
++			uint8 *drow = static_cast<uint8 *>(scaled->getBasePtr(0, y * scale + sy));
++			for (int x = 0; x < src.w; x++)
++				memset(drow + x * scale, srow[x], scale);
++		}
++	}
++	_scaledFrameBytes += scaled->w * scaled->h;
++	ScaledFrame entry = { scaled, src.getPixels(), scale };
++	(*_scaledFrames)[frame] = entry;
++	return scaled;
++}
++
++// Build the paint source for a frame, converting the position to physical
++// coordinates. The anchor offsets are adjusted so mirrored frames line up.
++static FrameSrc makeFrameSrc(const ShapeFrame *frame, int scale, bool mirrored, int32 &x, int32 &y) {
++	FrameSrc fs;
++	if (scale == 1) {
++		fs._surf = &frame->getSurface();
++		fs._xoff = frame->_xoff;
++		fs._yoff = frame->_yoff;
++	} else {
++		fs._surf = getScaledFrame(frame, scale);
++		fs._xoff = mirrored ? frame->_xoff * scale + scale - 1 : frame->_xoff * scale;
++		fs._yoff = frame->_yoff * scale;
++		x *= scale;
++		y *= scale;
++	}
++	fs._keycolor = frame->_keycolor;
++	return fs;
++}
++
++// Alpha-blend an ARGB8888 HD frame. If the palette has a colour transform
++// active (fades, flashes), apply it so HD art matches the rest of the scene.
++template<typename uintX>
++void inline paintHDLogic(uint8 *pixels, int32 pitch, const Common::Rect &clipWindow,
++						 const Graphics::PixelFormat &format, const Graphics::Surface &src,
++						 int32 left, int32 top, bool mirrored, const Palette *pal) {
++	Common::Rect dst(left, top, left + src.w, top + src.h);
++	Common::Rect clipped = dst;
++	clipped.clip(clipWindow);
++	if (clipped.isEmpty())
++		return;
++
++	const bool transform = pal &&
++		(pal->_matrix[0] != 0x800 || pal->_matrix[1] || pal->_matrix[2] || pal->_matrix[3] ||
++		 pal->_matrix[4] || pal->_matrix[5] != 0x800 || pal->_matrix[6] || pal->_matrix[7] ||
++		 pal->_matrix[8] || pal->_matrix[9] || pal->_matrix[10] != 0x800 || pal->_matrix[11]);
++
++	for (int y = clipped.top; y < clipped.bottom; y++) {
++		const uint32 *srow = static_cast<const uint32 *>(src.getBasePtr(0, y - dst.top));
++		uintX *drow = reinterpret_cast<uintX *>(pixels + y * pitch);
++		for (int x = clipped.left; x < clipped.right; x++) {
++			const int sx = mirrored ? (dst.right - 1 - x) : (x - dst.left);
++			const uint32 argb = srow[sx];
++			const uint32 a = argb >> 24;
++			if (!a)
++				continue;
++			int r = (argb >> 16) & 0xFF, g = (argb >> 8) & 0xFF, b = argb & 0xFF;
++			if (transform)
++				pal->transformRGB(r, g, b);
++			if (a == 0xFF) {
++				drow[x] = static_cast<uintX>(format.RGBToColor(r, g, b));
++			} else {
++				uint8 dr, dg, db;
++				format.colorToRGB(drow[x], dr, dg, db);
++				const uint32 ia = 255 - a;
++				drow[x] = static_cast<uintX>(format.RGBToColor((r * a + dr * ia) / 255,
++															   (g * a + dg * ia) / 255,
++															   (b * a + db * ia) / 255));
++			}
++		}
++	}
++}
++
+ template<typename uintX>
+ void inline paintLogic(uint8 *pixels, int32 pitch,
+ 					   const Common::Rect &clipWindow,
+ 					   const Graphics::PixelFormat &format,
+-					   const ShapeFrame *frame, int32 x, int32 y, bool mirrored,
++					   const FrameSrc *frame, int32 x, int32 y, bool mirrored,
+ 					   const uint32 *map) {
+ 	const Graphics::Surface &src = frame->getSurface();
+ 	Common::Rect srcRect(0, 0, src.w, src.h);
+@@ -693,7 +915,7 @@ template<typename uintX>
+ void inline paintBlendedLogic(uint8 *pixels, int32 pitch,
+ 							  const Common::Rect &clipWindow,
+ 							  const Graphics::PixelFormat &format,
+-							  const ShapeFrame *frame, int32 x, int32 y,
++							  const FrameSrc *frame, int32 x, int32 y,
+ 							  bool mirrored, bool invisible, uint32 highlight,
+ 							  const uint32 *map, const uint32 *xform_map) {
+ 	const Graphics::Surface &src = frame->getSurface();
+@@ -888,19 +1110,57 @@ void inline paintBlendedLogic(uint8 *pixels, int32 pitch,
+ //
+ // Desc: Standard shape drawing functions. Clips but doesn't do anything else
+ //
++bool RenderSurface::paintHD(const Shape *s, uint32 framenum, int32 x, int32 y, bool mirrored) {
++	if (_scale != HDShapeCache::HD_SCALE)
++		return false;
++	HDShapeCache *cache = HDShapeCache::get_instance();
++	if (!cache->hasAny())
++		return false;
++
++	// HD art is made with the game palette; shapes drawn with any other
++	// palette keep their original pixels.
++	PaletteManager *pm = PaletteManager::get_instance();
++	if (!pm || s->getPalette() != pm->getPalette(PaletteManager::Pal_Game))
++		return false;
++
++	uint16 flexId;
++	uint32 shapenum;
++	s->getShapeId(flexId, shapenum);
++	const Graphics::Surface *hd = cache->getFrame(flexId, shapenum, framenum);
++	const ShapeFrame *frame = s->getFrame(framenum);
++	if (!hd || !frame || hd->w != frame->_width * _scale || hd->h != frame->_height * _scale)
++		return false;
++
++	const int32 top = (y - frame->_yoff) * _scale;
++	const int32 left = mirrored ? (x + frame->_xoff + 1) * _scale - hd->w : (x - frame->_xoff) * _scale;
++	if (_surface->format.bytesPerPixel == 4)
++		paintHDLogic<uint32>(_pixels, _pitch, physClip(), _surface->format, *hd, left, top, mirrored, s->getPalette());
++	else if (_surface->format.bytesPerPixel == 2)
++		paintHDLogic<uint16>(_pixels, _pitch, physClip(), _surface->format, *hd, left, top, mirrored, s->getPalette());
++	else
++		return false;
++	return true;
++}
++
+ void RenderSurface::Paint(const Shape *s, uint32 framenum, int32 x, int32 y, bool mirrored) {
+ 	const ShapeFrame *frame = s->getFrame(framenum);
+ 	if (!frame || !s->getPalette())
+ 		return;
+ 
++	if (paintHD(s, framenum, x, y, mirrored))
++		return;
++
++	const FrameSrc fs = makeFrameSrc(frame, _scale, mirrored, x, y);
++	const Common::Rect clip = physClip();
++
+ 	const uint32 *map = s->getPalette()->_native;
+ 
+ 	if (_surface->format.bytesPerPixel == 4)
+-		paintLogic<uint32>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, map);
++		paintLogic<uint32>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, map);
+ 	else if (_surface->format.bytesPerPixel == 2)
+-		paintLogic<uint16>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, map);
++		paintLogic<uint16>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, map);
+ 	else if (_surface->format.isCLUT8())
+-		paintLogic<uint8>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, map);
++		paintLogic<uint8>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, map);
+ 	else
+ 		error("Paint not supported for surface format: %s", _surface->format.toString().c_str());
+ }
+@@ -915,13 +1175,16 @@ void RenderSurface::PaintTranslucent(const Shape *s, uint32 framenum, int32 x, i
+ 	if (!frame || !s->getPalette())
+ 		return;
+ 
++	const FrameSrc fs = makeFrameSrc(frame, _scale, mirrored, x, y);
++	const Common::Rect clip = physClip();
++
+ 	const uint32 *map = s->getPalette()->_native;
+ 	const uint32 *xform_map = s->getPalette()->_xform;
+ 
+ 	if (_surface->format.bytesPerPixel == 4)
+-		paintBlendedLogic<uint32>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, false, 0, map, xform_map);
++		paintBlendedLogic<uint32>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, false, 0, map, xform_map);
+ 	else if (_surface->format.bytesPerPixel == 2)
+-		paintBlendedLogic<uint16>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, false, 0, map, xform_map);
++		paintBlendedLogic<uint16>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, false, 0, map, xform_map);
+ 	else
+ 		error("PaintTranslucent not supported for surface format: %s", _surface->format.toString().c_str());
+ }
+@@ -936,13 +1199,16 @@ void RenderSurface::PaintInvisible(const Shape *s, uint32 framenum, int32 x, int
+ 	if (!frame || !s->getPalette())
+ 		return;
+ 
++	const FrameSrc fs = makeFrameSrc(frame, _scale, mirrored, x, y);
++	const Common::Rect clip = physClip();
++
+ 	const uint32 *map = s->getPalette()->_native;
+ 	const uint32 *xform_map = trans ? s->getPalette()->_xform : nullptr;
+ 
+ 	if (_surface->format.bytesPerPixel == 4)
+-		paintBlendedLogic<uint32>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, true, 0, map, xform_map);
++		paintBlendedLogic<uint32>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, true, 0, map, xform_map);
+ 	else if (_surface->format.bytesPerPixel == 2)
+-		paintBlendedLogic<uint16>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, true, 0, map, xform_map);
++		paintBlendedLogic<uint16>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, true, 0, map, xform_map);
+ 	else
+ 		error("PaintInvisible not supported for surface format: %s", _surface->format.toString().c_str());
+ }
+@@ -957,13 +1223,16 @@ void RenderSurface::PaintHighlight(const Shape *s, uint32 framenum, int32 x, int
+ 	if (!frame || !s->getPalette())
+ 		return;
+ 
++	const FrameSrc fs = makeFrameSrc(frame, _scale, mirrored, x, y);
++	const Common::Rect clip = physClip();
++
+ 	const uint32 *map = s->getPalette()->_native;
+ 	const uint32 *xform_map = trans ? s->getPalette()->_xform : nullptr;
+ 
+ 	if (_surface->format.bytesPerPixel == 4)
+-		paintBlendedLogic<uint32>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, false, col32, map, xform_map);
++		paintBlendedLogic<uint32>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, false, col32, map, xform_map);
+ 	else if (_surface->format.bytesPerPixel == 2)
+-		paintBlendedLogic<uint16>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, false, col32, map, xform_map);
++		paintBlendedLogic<uint16>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, false, col32, map, xform_map);
+ 	else
+ 		error("PaintHighlight not supported for surface format: %s", _surface->format.toString().c_str());
+ }
+@@ -978,13 +1247,16 @@ void RenderSurface::PaintHighlightInvis(const Shape *s, uint32 framenum, int32 x
+ 	if (!frame || !s->getPalette())
+ 		return;
+ 
++	const FrameSrc fs = makeFrameSrc(frame, _scale, mirrored, x, y);
++	const Common::Rect clip = physClip();
++
+ 	const uint32 *map = s->getPalette()->_native;
+ 	const uint32 *xform_map = trans ? s->getPalette()->_xform : nullptr;
+ 
+ 	if (_surface->format.bytesPerPixel == 4)
+-		paintBlendedLogic<uint32>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, true, col32, map, xform_map);
++		paintBlendedLogic<uint32>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, true, col32, map, xform_map);
+ 	else if (_surface->format.bytesPerPixel == 2)
+-		paintBlendedLogic<uint16>(_pixels, _pitch, _clipWindow, _surface->format, frame, x, y, mirrored, true, col32, map, xform_map);
++		paintBlendedLogic<uint16>(_pixels, _pitch, clip, _surface->format, &fs, x, y, mirrored, true, col32, map, xform_map);
+ 	else
+ 		error("PaintHighlightInvis not supported for surface format: %s", _surface->format.toString().c_str());
+ }
+diff --git a/engines/ultima/ultima8/gfx/render_surface.h b/engines/ultima/ultima8/gfx/render_surface.h
+index 55990928..d9b46ad6 100644
+--- a/engines/ultima/ultima8/gfx/render_surface.h
++++ b/engines/ultima/ultima8/gfx/render_surface.h
+@@ -53,15 +53,33 @@ private:
+ 	Graphics::ManagedSurface *_surface;
+ 	DisposeAfterUse::Flag _disposeAfterUse;
+ 
++	// Render scale: the physical surface is _scale times the logical size.
++	// All coordinates passed to this class are logical.
++	int _scale;
++	// Scratch surface for scaling blit sources
++	Graphics::ManagedSurface _scaleTemp;
++
+ 	// Update the Pixels Pointer
+ 	void SetPixelsPointer();
+ 
++	// Clipping window in physical pixels
++	Common::Rect physClip() const;
++	// Scale a region of a blit source by _scale into _scaleTemp
++	const Graphics::ManagedSurface &scaleBlitSource(const Graphics::Surface &src, const Common::Rect &srcRect);
++	// Paint an HD replacement frame if one exists. Returns true if painted.
++	bool paintHD(const Shape *s, uint32 framenum, int32 x, int32 y, bool mirrored);
++
+ public:
+ 	// Create a render surface
+ 	RenderSurface(int width, int height, const Graphics::PixelFormat &format);
+ 
+-	// Create from a managed surface
+-	RenderSurface(Graphics::ManagedSurface *s, DisposeAfterUse::Flag disposeAfterUse = DisposeAfterUse::YES);
++	// Create from a managed surface. With scale > 1 the surface is scale times
++	// larger than the logical coordinate space used for drawing.
++	RenderSurface(Graphics::ManagedSurface *s, DisposeAfterUse::Flag disposeAfterUse = DisposeAfterUse::YES, int scale = 1);
++
++	int getScale() const {
++		return _scale;
++	}
+ 
+ 	~RenderSurface();
+ 
+diff --git a/engines/ultima/ultima8/kernel/mouse.cpp b/engines/ultima/ultima8/kernel/mouse.cpp
+index 204e3347..e4ce9120 100644
+--- a/engines/ultima/ultima8/kernel/mouse.cpp
++++ b/engines/ultima/ultima8/kernel/mouse.cpp
+@@ -579,7 +579,23 @@ void Mouse::update() {
+ 
+ 			if (frame >= 0 && (uint)frame < mouse->frameCount()) {
+ 				const ShapeFrame *f = mouse->getFrame(frame);
+-				CursorMan.replaceCursor(f->getSurface(), f->_xoff, f->_yoff, f->_keycolor);
++				const int scale = Ultima8Engine::get_instance()->getRenderScale();
++				if (scale > 1) {
++					// Scale the cursor to match the scaled screen.
++					const Graphics::Surface &src = f->getSurface();
++					Graphics::Surface scaled;
++					scaled.create(src.w * scale, src.h * scale, src.format);
++					for (int y = 0; y < scaled.h; y++) {
++						const uint8 *srow = static_cast<const uint8 *>(src.getBasePtr(0, y / scale));
++						uint8 *drow = static_cast<uint8 *>(scaled.getBasePtr(0, y));
++						for (int x = 0; x < scaled.w; x++)
++							drow[x] = srow[x / scale];
++					}
++					CursorMan.replaceCursor(scaled, f->_xoff * scale, f->_yoff * scale, f->_keycolor);
++					scaled.free();
++				} else {
++					CursorMan.replaceCursor(f->getSurface(), f->_xoff, f->_yoff, f->_keycolor);
++				}
+ 				CursorMan.replaceCursorPalette(mouse->getPalette()->data(), 0, 256);
+ 				CursorMan.showMouse(true);
+ 			} else {
+diff --git a/engines/ultima/ultima8/misc/autotest.cpp b/engines/ultima/ultima8/misc/autotest.cpp
+index f037b52d..f4df7e18 100644
+--- a/engines/ultima/ultima8/misc/autotest.cpp
++++ b/engines/ultima/ultima8/misc/autotest.cpp
+@@ -175,15 +175,17 @@ void AutoTest::execute(const Common::String &line) {
+ 		Common::Event ev;
+ 		int32 mx, my;
+ 		Mouse::get_instance()->getMouseCoords(mx, my);
+-		ev.mouse.x = mx;
+-		ev.mouse.y = my;
++		const int scale = engine->getRenderScale();
++		ev.mouse.x = mx * scale;
++		ev.mouse.y = my * scale;
+ 		ev.type = (cmd == "mousedown") ? Common::EVENT_LBUTTONDOWN : Common::EVENT_LBUTTONUP;
+ 		g_system->getEventManager()->pushEvent(ev);
+ 	} else if (cmd == "click" || cmd == "mousemove") {
+ 		// Coordinates are in game screen pixels (640x480 for Crusader).
+ 		Common::Event ev;
+-		ev.mouse.x = atoi(tok.nextToken().c_str());
+-		ev.mouse.y = atoi(tok.nextToken().c_str());
++		const int scale = engine->getRenderScale();
++		ev.mouse.x = atoi(tok.nextToken().c_str()) * scale;
++		ev.mouse.y = atoi(tok.nextToken().c_str()) * scale;
+ 		ev.type = Common::EVENT_MOUSEMOVE;
+ 		g_system->warpMouse(ev.mouse.x, ev.mouse.y);
+ 		g_system->getEventManager()->pushEvent(ev);
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index 5dc71304..f03e6f35 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -32,6 +32,7 @@
+ #include "graphics/surface.h"
+ #include "video/avi_decoder.h"
+ #include "ultima/ultima8/misc/autotest.h"
++#include "ultima/ultima8/gfx/hd_shape_cache.h"
+ #include "ultima/ultima.h"
+ #include "ultima/ultima8/audio/audio_mixer.h"
+ #include "ultima/ultima8/audio/cru_music_process.h"
+@@ -122,7 +123,7 @@ Ultima8Engine *Ultima8Engine::_instance = nullptr;
+ 
+ Ultima8Engine::Ultima8Engine(OSystem *syst, const Ultima::UltimaGameDescription *gameDesc) :
+ 		Engine(syst), _gameDescription(gameDesc), _randomSource("Ultima8"),
+-		_isRunning(false), _autoTest(nullptr), _gameInfo(nullptr),
++		_isRunning(false), _autoTest(nullptr), _renderScale(1), _gameInfo(nullptr),
+ 		_configFileMan(nullptr), _saveCount(0), _game(nullptr), _lastError(Common::kNoError),
+ 		_kernel(nullptr), _objectManager(nullptr), _mouse(nullptr), _ucMachine(nullptr),
+ 		_screen(nullptr), _fontManager(nullptr), _paletteManager(nullptr), _gameData(nullptr),
+@@ -139,6 +140,7 @@ Ultima8Engine::Ultima8Engine(OSystem *syst, const Ultima::UltimaGameDescription
+ 
+ Ultima8Engine::~Ultima8Engine() {
+ 	delete _autoTest;
++	HDShapeCache::destroyInstance();
+ 	delete _kernel;
+ 	delete _objectManager;
+ 	delete _audioMixer;
+@@ -570,6 +572,11 @@ Common::Error Ultima8Engine::startupGame() {
+ 		ConfMan.registerDefault("height", _highRes ? CRUSADER_HIRES_SCREEN_HEIGHT : CRUSADER_DEFAULT_SCREEN_HEIGHT);
+ 	}
+ 
++	// Render scale: draw at a multiple of the game's resolution, using HD
++	// replacement art where available (hdshapes/ in the game directory).
++	if (GAME_IS_CRUSADER && ConfMan.hasKey("hd_scale"))
++		_renderScale = CLIP(ConfMan.getInt("hd_scale"), 1, 4);
++
+ 	int width = ConfMan.getInt("width");
+ 	int height = ConfMan.getInt("height");
+ 	Common::Error err = changeVideoMode(width, height);
+@@ -803,7 +810,7 @@ Common::Error Ultima8Engine::changeVideoMode(int width, int height) {
+ 	// Set Screen Resolution
+ 	debug(1, "Setting Video Mode %dx%d...", width, height);
+ 
+-	initGraphics(width, height, nullptr);
++	initGraphics(width * _renderScale, height * _renderScale, nullptr);
+ 
+ 	Graphics::PixelFormat format = g_system->getScreenFormat();
+ 	if (format.bytesPerPixel != 2 && format.bytesPerPixel != 4) {
+@@ -813,9 +820,9 @@ Common::Error Ultima8Engine::changeVideoMode(int width, int height) {
+ 	if (_screen)
+ 		delete _screen;
+ 
+-	// Set up blitting surface
+-	Graphics::ManagedSurface *surface = new Graphics::Screen(width, height, format);
+-	_screen = new RenderSurface(surface);
++	// Set up blitting surface (logical size width x height, physically scaled)
++	Graphics::ManagedSurface *surface = new Graphics::Screen(width * _renderScale, height * _renderScale, format);
++	_screen = new RenderSurface(surface, DisposeAfterUse::YES, _renderScale);
+ 
+ 	if (!_paletteManager) {
+ 		_paletteManager = new PaletteManager(format);
+@@ -884,7 +891,7 @@ void Ultima8Engine::handleEvent(const Common::Event &event) {
+ 		break;
+ 
+ 	case Common::EVENT_MOUSEMOVE:
+-		_mouse->setMouseCoords(event.mouse.x, event.mouse.y);
++		_mouse->setMouseCoords(event.mouse.x / getRenderScale(), event.mouse.y / getRenderScale());
+ 		break;
+ 	case Common::EVENT_JOYAXIS_MOTION: {
+ 		CruAvatarMoverProcess *cruMover = dynamic_cast<CruAvatarMoverProcess *>(_avatarMoverProcess);
+@@ -902,7 +909,7 @@ void Ultima8Engine::handleEvent(const Common::Event &event) {
+ 		else if (event.type == Common::EVENT_MBUTTONDOWN)
+ 			button = Mouse::BUTTON_MIDDLE;
+ 
+-		_mouse->setMouseCoords(event.mouse.x, event.mouse.y);
++		_mouse->setMouseCoords(event.mouse.x / getRenderScale(), event.mouse.y / getRenderScale());
+ 		_mouse->buttonDown(button);
+ 		break;
+ 	}
+@@ -916,7 +923,7 @@ void Ultima8Engine::handleEvent(const Common::Event &event) {
+ 		else if (event.type == Common::EVENT_MBUTTONUP)
+ 			button = Mouse::BUTTON_MIDDLE;
+ 
+-		_mouse->setMouseCoords(event.mouse.x, event.mouse.y);
++		_mouse->setMouseCoords(event.mouse.x / getRenderScale(), event.mouse.y / getRenderScale());
+ 		_mouse->buttonUp(button);
+ 		break;
+ 	}
+diff --git a/engines/ultima/ultima8/ultima8.h b/engines/ultima/ultima8/ultima8.h
+index de8a0af3..7087765c 100644
+--- a/engines/ultima/ultima8/ultima8.h
++++ b/engines/ultima/ultima8/ultima8.h
+@@ -69,6 +69,7 @@ private:
+ 
+ 	bool _isRunning;
+ 	AutoTest *_autoTest;
++	int _renderScale;
+ 	GameInfo *_gameInfo;
+ 	const UltimaGameDescription *_gameDescription;
+ 
+@@ -192,6 +193,11 @@ public:
+ 		return _screen;
+ 	}
+ 
++	//! Physical pixels per logical pixel on the screen surface ("hd_scale").
++	int getRenderScale() const {
++		return _renderScale;
++	}
++
+ 	Graphics::Screen *getScreen() const;
+ 
+ 	Common::Error runGame();
+-- 
+2.55.0.windows.5
+

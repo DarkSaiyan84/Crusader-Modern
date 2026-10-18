@@ -1,0 +1,130 @@
+From db5abe814c430372b10fbfeba6b35dd58548fef2 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 21:11:44 +1100
+Subject: [PATCH 23/32] AUDIO: Cubic interpolation for the MOD/XM/S3M player;
+ use it for Crusader music
+
+Crusader's AMF music played without interpolation, which sounds gritty.
+Adds a dumpmusic autotest command for offline checks.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ audio/mods/mod_xm_s3m.cpp                     | 35 ++++++++++++++++++-
+ .../ultima8/audio/cru_music_process.cpp       |  3 +-
+ engines/ultima/ultima8/misc/autotest.cpp      | 33 +++++++++++++++++
+ 3 files changed, 69 insertions(+), 2 deletions(-)
+
+diff --git a/audio/mods/mod_xm_s3m.cpp b/audio/mods/mod_xm_s3m.cpp
+index fb05b0c1..795bb5e9 100644
+--- a/audio/mods/mod_xm_s3m.cpp
++++ b/audio/mods/mod_xm_s3m.cpp
+@@ -1187,7 +1187,40 @@ void ModXmS3mStream::resample(const Channel &channel, int *mixBuf, int offset, i
+ 		loopEnd = sample->loopStart + loopLen;
+ 		outIdx = offset * 2;
+ 		outEnd = (offset + count) * 2;
+-		if (_interpolation) {
++		if (_interpolation >= 2) {
++			// 4-point cubic (Hermite) interpolation: smoother than linear,
++			// with less of the dull or gritty sound on pitched-down samples.
++			const float fraScale = 1.0f / (1 << FP_SHIFT);
++			while (outIdx < outEnd) {
++				if (samIdx >= loopEnd) {
++					if (loopLen > 1) {
++						while (samIdx >= loopEnd) {
++							samIdx -= loopLen;
++						}
++					} else {
++						break;
++					}
++				}
++				if (samIdx < 0)
++					samIdx = 0;
++				// The sample buffers hold one extra point past loopEnd.
++				const float p0 = sampleData[samIdx > 0 ? samIdx - 1 : 0];
++				const float p1 = sampleData[samIdx];
++				const float p2 = sampleData[samIdx + 1];
++				const float p3 = sampleData[samIdx + 2 <= loopEnd ? samIdx + 2 : samIdx + 1];
++				const float t = samFra * fraScale;
++				const float a = 1.5f * (p1 - p2) + 0.5f * (p3 - p0);
++				const float b = p0 - 2.5f * p1 + 2.0f * p2 - 0.5f * p3;
++				const float cc = 0.5f * (p2 - p0);
++				y = (int)(((a * t + b) * t + cc) * t + p1);
++				y = CLIP(y, -32768, 32767);
++				mixBuf[outIdx++] += (y * lGain) >> FP_SHIFT;
++				mixBuf[outIdx++] += (y * rGain) >> FP_SHIFT;
++				samFra += step;
++				samIdx += samFra >> FP_SHIFT;
++				samFra &= FP_MASK;
++			}
++		} else if (_interpolation) {
+ 			while (outIdx < outEnd) {
+ 				if (samIdx >= loopEnd) {
+ 					if (loopLen > 1) {
+diff --git a/engines/ultima/ultima8/audio/cru_music_process.cpp b/engines/ultima/ultima8/audio/cru_music_process.cpp
+index d86429a9..02d4e5a7 100644
+--- a/engines/ultima/ultima8/audio/cru_music_process.cpp
++++ b/engines/ultima/ultima8/audio/cru_music_process.cpp
+@@ -192,7 +192,8 @@ void CruMusicProcess::playMusic_internal(int track) {
+ 			return;
+ 		}
+ 
+-		Audio::AudioStream *stream = Audio::makeModXmS3mStream(rs, DisposeAfterUse::YES);
++		// Cubic interpolation: the default (none) makes the music gritty.
++		Audio::AudioStream *stream = Audio::makeModXmS3mStream(rs, DisposeAfterUse::YES, 0, 2);
+ 		if (!stream) {
+ 			error("Couldn't create stream from AMF file: %s", fname.c_str());
+ 			return;
+diff --git a/engines/ultima/ultima8/misc/autotest.cpp b/engines/ultima/ultima8/misc/autotest.cpp
+index 92b0e643..97b3cafd 100644
+--- a/engines/ultima/ultima8/misc/autotest.cpp
++++ b/engines/ultima/ultima8/misc/autotest.cpp
+@@ -34,6 +34,9 @@
+ #include "common/events.h"
+ #include "common/file.h"
+ #include "common/fs.h"
++#include "common/file.h"
++#include "audio/audiostream.h"
++#include "audio/mods/mod_xm_s3m.h"
+ #include "common/system.h"
+ #include "common/tokenizer.h"
+ #include "image/png.h"
+@@ -291,6 +294,36 @@ void AutoTest::execute(const Common::String &line) {
+ 		if (shown)
+ 			g_system->unlockScreen();
+ 		delete ws;
++	} else if (cmd == "dumpmusic") {
++		// dumpmusic <amf name> <seconds> <interpolation> <out.raw>: render
++		// music to raw 16-bit stereo for checking the player offline.
++		const Common::String name = tok.nextToken();
++		const int seconds = atoi(tok.nextToken().c_str());
++		const int interp = atoi(tok.nextToken().c_str());
++		const Common::String out = tok.nextToken();
++		Common::File *rs = new Common::File();
++		if (!rs->open(Common::Path(Common::String::format("sound/%s.amf", name.c_str())))) {
++			warning("autotest: no music %s", name.c_str());
++			delete rs;
++			return;
++		}
++		Audio::AudioStream *stream = Audio::makeModXmS3mStream(rs, DisposeAfterUse::YES, 0, interp);
++		Common::FSNode node(Common::Path(out, Common::Path::kNativeSeparator));
++		Common::SeekableWriteStream *ws = node.createWriteStream(false);
++		if (stream && ws) {
++			int16 buf[4096];
++			int total = stream->getRate() * 2 * seconds;
++			while (total > 0) {
++				const int got = stream->readBuffer(buf, MIN(total, 4096));
++				if (got <= 0)
++					break;
++				ws->write(buf, got * 2);
++				total -= got;
++			}
++			debug("autotest: music %s rate %d written to %s", name.c_str(), stream->getRate(), out.c_str());
++		}
++		delete ws;
++		delete stream;
+ 	} else if (cmd == "movie") {
+ 		MovieGump::CruMovieViewer(tok.nextToken(), 640, 480, nullptr, nullptr, 0);
+ 	} else if (cmd == "god") {
+-- 
+2.55.0.windows.5
+

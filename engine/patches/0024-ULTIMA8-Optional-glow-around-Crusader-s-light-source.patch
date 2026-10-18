@@ -1,0 +1,539 @@
+From 4f96ef292acf885902d2ec4f27a5447f6483bac3 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 21:20:17 +1100
+Subject: [PATCH 24/32] ULTIMA8: Optional glow around Crusader's light sources
+
+Effect sprites and colour-cycling pixels are marked in a quarter-res mask
+while painting; bright marked pixels get a blurred glow added in the
+post-process. Off while menus are open.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/ultima8/gfx/post_process.cpp   | 158 +++++++++++++++++-
+ engines/ultima/ultima8/gfx/post_process.h     |  18 +-
+ engines/ultima/ultima8/gfx/render_surface.cpp |  57 ++++++-
+ engines/ultima/ultima8/gfx/render_surface.h   |  26 ++-
+ .../ultima/ultima8/gumps/cru_options_gump.cpp |   3 +-
+ engines/ultima/ultima8/ultima8.cpp            |  13 +-
+ engines/ultima/ultima8/ultima8.h              |   1 +
+ engines/ultima/ultima8/world/item_sorter.cpp  |   5 +
+ 8 files changed, 268 insertions(+), 13 deletions(-)
+
+diff --git a/engines/ultima/ultima8/gfx/post_process.cpp b/engines/ultima/ultima8/gfx/post_process.cpp
+index f6efab8c..da2b3018 100644
+--- a/engines/ultima/ultima8/gfx/post_process.cpp
++++ b/engines/ultima/ultima8/gfx/post_process.cpp
+@@ -36,7 +36,13 @@ static const int SHARPEN = 72;     // unsharp amount on a 1 pixel radius
+ static const int SATURATION = 282; // 1.10x colour
+ static const int CONTRAST = 266;   // 1.04x around mid grey
+ 
+-PostProcess::PostProcess() {
++// Glow: in light sources, colours brighter than GLOW_START light up.
++static const int GLOW_START = 110;
++static const int GLOW_STRENGTH = 300; // 1/256ths
++static const int GLOW_SCALE = 4;      // glow resolution divisor
++static const int GLOW_RADIUS = 3;     // box blur radius (glow pixels), run twice
++
++PostProcess::PostProcess() : _qw(0), _qh(0) {
+ 	for (int i = 0; i < 256; i++)
+ 		_contrast[i] = CLIP(128 + (((i - 128) * CONTRAST) >> 8), 0, 255);
+ }
+@@ -49,14 +55,30 @@ static inline int clampByte(int v) {
+ 	return v < 0 ? 0 : (v > 255 ? 255 : v);
+ }
+ 
+-bool PostProcess::present(const Graphics::Surface &frame) {
++bool PostProcess::present(const Graphics::Surface &frame, bool sharpen, bool glow,
++						  const Common::Array<uint8> &glowMask, int maskW, int maskH) {
+ 	const Graphics::PixelFormat &fmt = frame.format;
+ 	if (fmt.bytesPerPixel != 4 || fmt.rBits() != 8 || fmt.gBits() != 8 || fmt.bBits() != 8 || frame.h < 3 || frame.w < 3)
+ 		return false;
++	if (!sharpen && !glow)
++		return false;
+ 	if (_out.w != frame.w || _out.h != frame.h || _out.format != frame.format) {
+ 		_out.free();
+ 		_out.create(frame.w, frame.h, frame.format);
+ 	}
++	if (sharpen)
++		sharpenInto(frame);
++	else
++		_out.copyFrom(frame);
++	if (glow && buildGlow(frame, glowMask, maskW, maskH))
++		addGlow();
++	g_system->copyRectToScreen(_out.getPixels(), _out.pitch, 0, 0, _out.w, _out.h);
++	g_system->updateScreen();
++	return true;
++}
++
++void PostProcess::sharpenInto(const Graphics::Surface &frame) {
++	const Graphics::PixelFormat &fmt = frame.format;
+ 	// Edge rows and columns are copied as they are.
+ 	memcpy(_out.getBasePtr(0, 0), frame.getBasePtr(0, 0), frame.w * 4);
+ 	memcpy(_out.getBasePtr(0, frame.h - 1), frame.getBasePtr(0, frame.h - 1), frame.w * 4);
+@@ -144,10 +166,138 @@ bool PostProcess::present(const Graphics::Surface &frame) {
+ 			out[x] = ((uint32)r << rs) | ((uint32)g << gs) | ((uint32)b << bs) | amask;
+ 		}
+ 	}
+-	g_system->copyRectToScreen(_out.getPixels(), _out.pitch, 0, 0, _out.w, _out.h);
+-	g_system->updateScreen();
++}
++
++bool PostProcess::buildGlow(const Graphics::Surface &frame, const Common::Array<uint8> &mask, int maskW, int maskH) {
++	const Graphics::PixelFormat &fmt = frame.format;
++	const uint rs = fmt.rShift, gs = fmt.gShift, bs = fmt.bShift;
++	_qw = frame.w / GLOW_SCALE;
++	_qh = frame.h / GLOW_SCALE;
++	if (_qw < 2 || _qh < 2 || maskW != _qw || maskH != _qh || mask.size() != (uint)(_qw * _qh))
++		return false;
++	for (int c = 0; c < 3; c++)
++		_glow[c].resize(_qw * _qh);
++	_tmp.resize(_qw * _qh);
++
++	// Source: in cells the game marked as light sources, how far pixels are
++	// above GLOW_START, sampled at four points of each cell.
++	bool any = false;
++	for (int qy = 0; qy < _qh; qy++) {
++		for (int qx = 0; qx < _qw; qx++) {
++			int sr = 0, sg = 0, sb = 0;
++			for (int k = 0; k < 4 && mask[qy * _qw + qx]; k++) {
++				const int x = qx * GLOW_SCALE + 1 + (k & 1) * 2, y = qy * GLOW_SCALE + 1 + (k >> 1) * 2;
++				const uint32 p = *static_cast<const uint32 *>(frame.getBasePtr(x, y));
++				const int r = (p >> rs) & 0xFF, g = (p >> gs) & 0xFF, b = (p >> bs) & 0xFF;
++				const int mx = MAX(r, MAX(g, b));
++				if (mx <= GLOW_START)
++					continue;
++				// 0..256: brightness above the threshold
++				const int wgt = (mx - GLOW_START) * 256 / (255 - GLOW_START);
++				sr += r * wgt;
++				sg += g * wgt;
++				sb += b * wgt;
++			}
++			const int i = qy * _qw + qx;
++			_glow[0][i] = MIN(255, sr >> 10);
++			_glow[1][i] = MIN(255, sg >> 10);
++			_glow[2][i] = MIN(255, sb >> 10);
++			any = any || _glow[0][i] || _glow[1][i] || _glow[2][i];
++		}
++	}
++	if (!any)
++		return false;
++	for (int c = 0; c < 3; c++) {
++		blurPlane(_glow[c].data());
++		blurPlane(_glow[c].data());
++	}
++
++	// Stretch each glow row to full width, in the screen's pixel layout.
++	const int w = frame.w;
++	_glowRows.resize(_qh * w);
++	_glowRowUsed.resize(_qh);
++	for (int qy = 0; qy < _qh; qy++) {
++		const uint8 *pr = &_glow[0][qy * _qw], *pg = &_glow[1][qy * _qw], *pb = &_glow[2][qy * _qw];
++		uint32 *row = &_glowRows[qy * w];
++		bool used = false;
++		for (int x = 0; x < w; x++) {
++			const int fx = x * 256 / GLOW_SCALE - 128; // between sample centres
++			const int q0 = CLIP(fx >> 8, 0, _qw - 1), q1 = MIN(q0 + 1, _qw - 1);
++			const int f = fx < 0 ? 0 : (fx & 0xFF);
++			const int r = ((pr[q0] * (256 - f) + pr[q1] * f) >> 8) * GLOW_STRENGTH >> 8;
++			const int g = ((pg[q0] * (256 - f) + pg[q1] * f) >> 8) * GLOW_STRENGTH >> 8;
++			const int b = ((pb[q0] * (256 - f) + pb[q1] * f) >> 8) * GLOW_STRENGTH >> 8;
++			row[x] = ((uint32)MIN(255, r) << rs) | ((uint32)MIN(255, g) << gs) | ((uint32)MIN(255, b) << bs);
++			used = used || row[x];
++		}
++		_glowRowUsed[qy] = used;
++	}
+ 	return true;
+ }
+ 
++void PostProcess::blurPlane(uint8 *plane) {
++	const int n = 2 * GLOW_RADIUS + 1;
++	// Horizontal box blur into _tmp...
++	for (int y = 0; y < _qh; y++) {
++		const uint8 *src = plane + y * _qw;
++		uint8 *dst = &_tmp[y * _qw];
++		int sum = 0;
++		for (int i = -GLOW_RADIUS; i <= GLOW_RADIUS; i++)
++			sum += src[CLIP(i, 0, _qw - 1)];
++		for (int x = 0; x < _qw; x++) {
++			dst[x] = sum / n;
++			sum += src[MIN(x + GLOW_RADIUS + 1, _qw - 1)] - src[MAX(x - GLOW_RADIUS, 0)];
++		}
++	}
++	// ...then vertical back into the plane.
++	for (int x = 0; x < _qw; x++) {
++		int sum = 0;
++		for (int i = -GLOW_RADIUS; i <= GLOW_RADIUS; i++)
++			sum += _tmp[CLIP(i, 0, _qh - 1) * _qw + x];
++		for (int y = 0; y < _qh; y++) {
++			plane[y * _qw + x] = sum / n;
++			sum += _tmp[MIN(y + GLOW_RADIUS + 1, _qh - 1) * _qw + x] - _tmp[MAX(y - GLOW_RADIUS, 0) * _qw + x];
++		}
++	}
++}
++
++void PostProcess::addGlow() {
++	const int w = _out.w;
++	for (int y = 0; y < _out.h; y++) {
++		// Between the two nearest glow rows.
++		const int fy = y * 256 / GLOW_SCALE - 128;
++		const int q0 = CLIP(fy >> 8, 0, _qh - 1), q1 = MIN(q0 + 1, _qh - 1);
++		const int f = fy < 0 ? 0 : (fy & 0xFF);
++		if (!_glowRowUsed[q0] && !_glowRowUsed[q1])
++			continue;
++		const uint32 *a = &_glowRows[q0 * w], *b = &_glowRows[q1 * w];
++		uint32 *out = static_cast<uint32 *>(_out.getBasePtr(0, y));
++		int x = 0;
++#ifdef POSTPROCESS_SSE2
++		const __m128i zero = _mm_setzero_si128();
++		const __m128i wa = _mm_set1_epi16(256 - f), wb = _mm_set1_epi16(f);
++		for (; x + 4 <= w; x += 4) {
++			const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i *>(a + x));
++			const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + x));
++			const __m128i lo = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(va, zero), wa),
++															_mm_mullo_epi16(_mm_unpacklo_epi8(vb, zero), wb)), 8);
++			const __m128i hi = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(va, zero), wa),
++															_mm_mullo_epi16(_mm_unpackhi_epi8(vb, zero), wb)), 8);
++			__m128i *o = reinterpret_cast<__m128i *>(out + x);
++			_mm_storeu_si128(o, _mm_adds_epu8(_mm_loadu_si128(o), _mm_packus_epi16(lo, hi)));
++		}
++#endif
++		for (; x < w; x++) {
++			uint32 res = out[x];
++			for (int sh = 0; sh < 32; sh += 8) {
++				const int v = (((a[x] >> sh) & 0xFF) * (256 - f) + ((b[x] >> sh) & 0xFF) * f) >> 8;
++				const int sum = MIN(255, (int)((res >> sh) & 0xFF) + v);
++				res = (res & ~(0xFFu << sh)) | ((uint32)sum << sh);
++			}
++			out[x] = res;
++		}
++	}
++}
++
+ } // End of namespace Ultima8
+ } // End of namespace Ultima
+diff --git a/engines/ultima/ultima8/gfx/post_process.h b/engines/ultima/ultima8/gfx/post_process.h
+index 1523d18e..1b2d4b5f 100644
+--- a/engines/ultima/ultima8/gfx/post_process.h
++++ b/engines/ultima/ultima8/gfx/post_process.h
+@@ -22,6 +22,7 @@
+ #ifndef ULTIMA8_GFX_POSTPROCESS_H
+ #define ULTIMA8_GFX_POSTPROCESS_H
+ 
++#include "common/array.h"
+ #include "graphics/surface.h"
+ 
+ namespace Ultima {
+@@ -29,7 +30,8 @@ namespace Ultima8 {
+ 
+ /**
+  * Whole-screen effects applied to the finished frame just before it is
+- * shown: a light sharpen with a little extra colour and contrast.
++ * shown: a light sharpen with a little extra colour and contrast, and a soft
++ * glow around bright, strongly coloured pixels (lights, fire, screens).
+  * Only 32-bit surfaces are processed.
+  */
+ class PostProcess {
+@@ -39,12 +41,24 @@ public:
+ 
+ 	//! Process the frame into a separate buffer and show that on screen;
+ 	//! the frame itself is left unchanged. Returns false if nothing was done.
+-	bool present(const Graphics::Surface &frame);
++	//! glowMask marks which cells (GLOW_SCALE pixels square) give off light.
++	bool present(const Graphics::Surface &frame, bool sharpen, bool glow,
++				 const Common::Array<uint8> &glowMask, int maskW, int maskH);
+ 
+ private:
+ 	Graphics::Surface _out;
+ 	uint8 _contrast[256];
+ 
++	// Glow, worked out at a quarter of the screen size.
++	int _qw, _qh;
++	Common::Array<uint8> _glow[3], _tmp; //!< r, g, b planes
++	Common::Array<uint32> _glowRows;     //!< glow rows stretched to full width
++	Common::Array<bool> _glowRowUsed;
++
++	void sharpenInto(const Graphics::Surface &frame);
++	bool buildGlow(const Graphics::Surface &frame, const Common::Array<uint8> &mask, int maskW, int maskH);
++	void blurPlane(uint8 *plane);
++	void addGlow();
+ };
+ 
+ } // End of namespace Ultima8
+diff --git a/engines/ultima/ultima8/gfx/render_surface.cpp b/engines/ultima/ultima8/gfx/render_surface.cpp
+index 005a8659..8ee76b95 100644
+--- a/engines/ultima/ultima8/gfx/render_surface.cpp
++++ b/engines/ultima/ultima8/gfx/render_surface.cpp
+@@ -37,7 +37,7 @@ namespace Ultima8 {
+ RenderSurface::RenderSurface(int width, int height, const Graphics::PixelFormat &format) :
+ 		_pixels(nullptr), _ox(0), _oy(0), _pitch(0),
+ 		_flipped(false), _clipWindow(0, 0, 0, 0), _lockCount(0),
+-		_disposeAfterUse(DisposeAfterUse::YES), _scale(1) {
++		_disposeAfterUse(DisposeAfterUse::YES), _scale(1), _glowMaskW(0), _glowMaskH(0), _glowMarking(false) {
+ 
+ 	_surface = new Graphics::ManagedSurface(width, height, format);
+ 	_clipWindow.setWidth(_surface->w);
+@@ -49,7 +49,8 @@ RenderSurface::RenderSurface(int width, int height, const Graphics::PixelFormat
+ RenderSurface::RenderSurface(Graphics::ManagedSurface *s, DisposeAfterUse::Flag disposeAfterUse, int scale) :
+ 		_pixels(nullptr), _ox(0), _oy(0), _pitch(0),
+ 		_flipped(false), _clipWindow(0, 0, 0, 0), _lockCount(0),
+-		_surface(s), _disposeAfterUse(disposeAfterUse), _scale(MAX(1, scale)) {
++		_surface(s), _disposeAfterUse(disposeAfterUse), _scale(MAX(1, scale)), _glowMaskW(0), _glowMaskH(0),
++		_glowMarking(false) {
+ 
+ 	_clipWindow.setWidth(_surface->w / _scale);
+ 	_clipWindow.setHeight(_surface->h / _scale);
+@@ -57,6 +58,42 @@ RenderSurface::RenderSurface(Graphics::ManagedSurface *s, DisposeAfterUse::Flag
+ 	SetPixelsPointer();
+ }
+ 
++void RenderSurface::clearGlowMask() {
++	_glowMaskW = _surface->w / GLOW_CELL;
++	_glowMaskH = _surface->h / GLOW_CELL;
++	_glowMask.resize(_glowMaskW * _glowMaskH);
++	if (!_glowMask.empty())
++		memset(_glowMask.data(), 0, _glowMask.size());
++}
++
++void RenderSurface::markGlowPhys(int32 px, int32 py, const Common::Rect &clip) {
++	if (!clip.contains(px, py))
++		return;
++	const int32 mx = (px + _ox * _scale) / GLOW_CELL, my = (py + _oy * _scale) / GLOW_CELL;
++	if (mx >= 0 && my >= 0 && mx < _glowMaskW && my < _glowMaskH)
++		_glowMask[my * _glowMaskW + mx] = 1;
++}
++
++void RenderSurface::markGlow(const ShapeFrame *frame, int32 x, int32 y, bool mirrored) {
++	if (_glowMask.empty())
++		return;
++	const Graphics::Surface &src = frame->getSurface();
++	const Common::Rect clip = physClip();
++	const int32 top = (y - frame->_yoff) * _scale;
++	const int32 left = mirrored ? (x + frame->_xoff + 1 - src.w) * _scale : (x - frame->_xoff) * _scale;
++	// Cells are at least as big as a scaled pixel, so marking the centre of
++	// each source pixel covers the shape.
++	for (int fy = 0; fy < src.h; fy++) {
++		const uint8 *row = static_cast<const uint8 *>(src.getBasePtr(0, fy));
++		for (int fx = 0; fx < src.w; fx++) {
++			if (row[fx] == frame->_keycolor)
++				continue;
++			const int sx = mirrored ? src.w - 1 - fx : fx;
++			markGlowPhys(left + sx * _scale + _scale / 2, top + fy * _scale + _scale / 2, clip);
++		}
++	}
++}
++
+ Common::Rect RenderSurface::physClip() const {
+ 	return Common::Rect(_clipWindow.left * _scale, _clipWindow.top * _scale,
+ 						_clipWindow.right * _scale, _clipWindow.bottom * _scale);
+@@ -1338,6 +1375,14 @@ bool RenderSurface::paintHD(const Shape *s, uint32 framenum, int32 x, int32 y, b
+ 		paintHDLogic<uint32>(_pixels, _pitch, physClip(), _surface->format, *hd, left, top, mirrored, s->getPalette(), highlight);
+ 		if (cycle)
+ 			paintCyclePixels<uint32>(_pixels, _pitch, physClip(), *cycle, frame->_width, left, top, _scale, mirrored, map);
++		// Blinking lights and screens give off light.
++		if (cycle && !_glowMask.empty()) {
++			const Common::Rect clip = physClip();
++			for (const uint32 p : *cycle) {
++				const int cx = mirrored ? frame->_width - 1 - (int)(p & 0xFFF) : (int)(p & 0xFFF);
++				markGlowPhys(left + cx * _scale, top + (int)((p >> 12) & 0xFFF) * _scale, clip);
++			}
++		}
+ 	} else if (_surface->format.bytesPerPixel == 2) {
+ 		paintHDLogic<uint16>(_pixels, _pitch, physClip(), _surface->format, *hd, left, top, mirrored, s->getPalette(), highlight);
+ 		if (cycle)
+@@ -1352,6 +1397,8 @@ void RenderSurface::Paint(const Shape *s, uint32 framenum, int32 x, int32 y, boo
+ 	const ShapeFrame *frame = s->getFrame(framenum);
+ 	if (!frame || !s->getPalette())
+ 		return;
++	if (_glowMarking)
++		markGlow(frame, x, y, mirrored);
+ 
+ 	if (paintHD(s, framenum, x, y, mirrored))
+ 		return;
+@@ -1399,6 +1446,8 @@ void RenderSurface::PaintTranslucent(const Shape *s, uint32 framenum, int32 x, i
+ 	const ShapeFrame *frame = s->getFrame(framenum);
+ 	if (!frame || !s->getPalette())
+ 		return;
++	if (_glowMarking)
++		markGlow(frame, x, y, mirrored);
+ 
+ 	if (paintHDTranslucent(s, framenum, x, y, mirrored))
+ 		return;
+@@ -1426,6 +1475,8 @@ void RenderSurface::PaintInvisible(const Shape *s, uint32 framenum, int32 x, int
+ 	const ShapeFrame *frame = s->getFrame(framenum);
+ 	if (!frame || !s->getPalette())
+ 		return;
++	if (_glowMarking)
++		markGlow(frame, x, y, mirrored);
+ 
+ 	const FrameSrc fs = makeFrameSrc(frame, _scale, mirrored, x, y);
+ 	const Common::Rect clip = physClip();
+@@ -1450,6 +1501,8 @@ void RenderSurface::PaintHighlight(const Shape *s, uint32 framenum, int32 x, int
+ 	const ShapeFrame *frame = s->getFrame(framenum);
+ 	if (!frame || !s->getPalette())
+ 		return;
++	if (_glowMarking)
++		markGlow(frame, x, y, mirrored);
+ 
+ 	if (!trans && paintHD(s, framenum, x, y, mirrored, col32))
+ 		return;
+diff --git a/engines/ultima/ultima8/gfx/render_surface.h b/engines/ultima/ultima8/gfx/render_surface.h
+index e80b5da7..b3b72264 100644
+--- a/engines/ultima/ultima8/gfx/render_surface.h
++++ b/engines/ultima/ultima8/gfx/render_surface.h
+@@ -22,12 +22,14 @@
+ #ifndef ULTIMA8_GFX_RENDERSURFACE_H
+ #define ULTIMA8_GFX_RENDERSURFACE_H
+ 
++#include "common/array.h"
+ #include "graphics/managed_surface.h"
+ 
+ namespace Ultima {
+ namespace Ultima8 {
+ 
+ class Shape;
++class ShapeFrame;
+ 
+ //
+ // RenderSurface
+@@ -66,13 +68,35 @@ private:
+ 	Common::Rect physClip() const;
+ 	// Scale a region of a blit source by _scale into _scaleTemp
+ 	const Graphics::ManagedSurface &scaleBlitSource(const Graphics::Surface &src, const Common::Rect &srcRect);
+-	// Paint an HD replacement frame if one exists. Returns true if painted.
+ 	//! The HD replacement for a frame, or null; palIndex returns its palette
+ 	const Graphics::Surface *findHD(const Shape *s, uint32 framenum, int &palIndex) const;
++	// Paint an HD replacement frame if one exists. Returns true if painted.
+ 	bool paintHD(const Shape *s, uint32 framenum, int32 x, int32 y, bool mirrored, uint32 highlight = 0);
+ 	bool paintHDTranslucent(const Shape *s, uint32 framenum, int32 x, int32 y, bool mirrored);
+ 
++	// Glow mask: which parts of the screen give off light (effect sprites,
++	// blinking lights), one cell per GLOW_CELL x GLOW_CELL physical pixels.
++	Common::Array<uint8> _glowMask;
++	int _glowMaskW, _glowMaskH;
++	bool _glowMarking;
++	void markGlow(const ShapeFrame *frame, int32 x, int32 y, bool mirrored);
++	void markGlowPhys(int32 px, int32 py, const Common::Rect &clip);
++
+ public:
++	static const int GLOW_CELL = 4;
++
++	//! Start a new frame's glow mask (sized to the surface).
++	void clearGlowMask();
++	//! While on, painted shapes are marked as light sources in the glow mask.
++	void setGlowMarking(bool on) {
++		_glowMarking = on;
++	}
++	const Common::Array<uint8> &getGlowMask(int &w, int &h) const {
++		w = _glowMaskW;
++		h = _glowMaskH;
++		return _glowMask;
++	}
++
+ 	// Create a render surface
+ 	RenderSurface(int width, int height, const Graphics::PixelFormat &format);
+ 
+diff --git a/engines/ultima/ultima8/gumps/cru_options_gump.cpp b/engines/ultima/ultima8/gumps/cru_options_gump.cpp
+index 24cd333e..e32c634e 100644
+--- a/engines/ultima/ultima8/gumps/cru_options_gump.cpp
++++ b/engines/ultima/ultima8/gumps/cru_options_gump.cpp
+@@ -43,7 +43,7 @@ using namespace CruPanel;
+ static const int LIST_X = 24;
+ static const int LIST_W = PANEL_W - 48;
+ static const int VALUE_X = 300;
+-static const int ROW_H = 27;
++static const int ROW_H = 25;
+ static const int BAR_W = 200;
+ 
+ static const uint32 COL_BAR = TEX32_PACK_RGB(40, 200, 40);
+@@ -65,6 +65,7 @@ static const struct Option {
+ 	{ "SUBTITLES", "subtitles", OPT_TOGGLE, true, false, "ON", "OFF" },
+ 	{ "HD ARTWORK", "hd_scale", OPT_SCALE, true, true, "ON", "OFF" },
+ 	{ "SHARPEN AND COLOUR", "sharpen", OPT_TOGGLE, true, false, "ON", "OFF" },
++	{ "GLOWING LIGHTS", "glow", OPT_TOGGLE, true, false, "ON", "OFF" },
+ 	{ "WIDESCREEN", "widescreen", OPT_TOGGLE, true, true, "ON", "OFF" },
+ 	{ "MUSIC VOLUME", "music_volume", OPT_VOLUME, true, false, nullptr, nullptr },
+ 	{ "EFFECTS VOLUME", "sfx_volume", OPT_VOLUME, true, false, nullptr, nullptr },
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index d669f459..8e26b930 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -144,7 +144,7 @@ Ultima8Engine::Ultima8Engine(OSystem *syst, const Ultima::UltimaGameDescription
+ 		_showTouching(false), _hackMoverEnabled(false), _timeOffset(0),
+ 		_hasCheated(false), _cheatsEnabled(false),
+ 		_fontOverride(false), _fontAntialiasing(false), _audioMixer(0), _inverterGump(nullptr),
+-		_lerpFactor(256), _controllerActive(false), _postProcess(nullptr), _sharpen(false),
++		_lerpFactor(256), _controllerActive(false), _postProcess(nullptr), _sharpen(false), _glow(false),
+ 		_inBetweenFrame(false), _crusaderTeleporting(false), _moveKeyFrame(0),
+ 		_highRes(false), _priorFrameCounterTime(0) {
+ 	_instance = this;
+@@ -824,6 +824,10 @@ void Ultima8Engine::paint() {
+ 	_screen->fill32(TEX32_PACK_RGB(0x10, 0xFF, 0x10), r);
+ #endif
+ 
++	// No glow under menus: the mask only knows about the game world.
++	const bool glowNow = _glow && !_desktopGump->FindGump<ModalGump>();
++	if (glowNow)
++		_screen->clearGlowMask();
+ 	_desktopGump->Paint(_screen, _lerpFactor, false);
+ #ifdef PAINT_TIMING
+ 	tpaint += g_system->getMillis();
+@@ -840,9 +844,11 @@ void Ultima8Engine::paint() {
+ 	if (screen) {
+ 		// The sharpened copy goes to the display; the frame itself stays
+ 		// plain, so nothing gets sharpened twice.
+-		if (_sharpen && !_postProcess)
++		if ((_sharpen || _glow) && !_postProcess)
+ 			_postProcess = new PostProcess();
+-		if (_sharpen && _postProcess->present(*screen->surfacePtr())) {
++		int maskW, maskH;
++		const Common::Array<uint8> &glowMask = _screen->getGlowMask(maskW, maskH);
++		if (_postProcess && _postProcess->present(*screen->surfacePtr(), _sharpen, glowNow, glowMask, maskW, maskH)) {
+ 			screen->clearDirtyRects();
+ 		} else {
+ 			screen->update();
+@@ -1662,6 +1668,7 @@ void Ultima8Engine::applyGameSettings() {
+ 	_frameLimit = ConfMan.getBool("frameLimit");
+ 	_interpolate = ConfMan.getBool("interpolate");
+ 	_sharpen = GAME_IS_CRUSADER && (!ConfMan.hasKey("sharpen") || ConfMan.getBool("sharpen"));
++	_glow = GAME_IS_CRUSADER && (!ConfMan.hasKey("glow") || ConfMan.getBool("glow"));
+ 	_cheatsEnabled = ConfMan.getBool("cheat");
+ }
+ 
+diff --git a/engines/ultima/ultima8/ultima8.h b/engines/ultima/ultima8/ultima8.h
+index 6173af7f..f11ef1f9 100644
+--- a/engines/ultima/ultima8/ultima8.h
++++ b/engines/ultima/ultima8/ultima8.h
+@@ -110,6 +110,7 @@ private:
+ 	bool _controllerActive;  //!< last input came from a controller
+ 	class PostProcess *_postProcess; //!< whole-screen sharpen / colour
+ 	bool _sharpen;
++	bool _glow;
+ 	bool _inBetweenFrame;    //!< Set true if we are doing an inbetween frame
+ 	uint32 _priorFrameCounterTime;
+ 
+diff --git a/engines/ultima/ultima8/world/item_sorter.cpp b/engines/ultima/ultima8/world/item_sorter.cpp
+index 81332055..381e6ca2 100644
+--- a/engines/ultima/ultima8/world/item_sorter.cpp
++++ b/engines/ultima/ultima8/world/item_sorter.cpp
+@@ -424,6 +424,10 @@ bool ItemSorter::PaintSortItem(RenderSurface *surf, SortItem *si, bool showFootp
+ 
+ 	// Now paint us!
+ 	if (surf) {
++		// Crusader's effect sprites (explosions, fire, sparks, muzzle flashes)
++		// give off light; the aiming crosshair and item selector don't.
++		static const uint32 CROSSHAIR_SHAPE = 0x4CC, SELECTOR_SHAPE = 0x5a3;
++		surf->setGlowMarking(si->_sprite && si->_shapeNum != CROSSHAIR_SHAPE && si->_shapeNum != SELECTOR_SHAPE);
+ 		if (si->_extFlags & Item::EXT_HIGHLIGHT && si->_extFlags & Item::EXT_TRANSPARENT)
+ 			surf->PaintHighlightInvis(si->_shape, si->_frame, si->_sxBot, si->_syBot, si->_trans, (si->_flags & Item::FLG_FLIPPED) != 0, TRANSPARENT_COLOR);
+ 		if (si->_extFlags & Item::EXT_HIGHLIGHT)
+@@ -434,6 +438,7 @@ bool ItemSorter::PaintSortItem(RenderSurface *surf, SortItem *si, bool showFootp
+ 			surf->PaintTranslucent(si->_shape, si->_frame, si->_sxBot, si->_syBot, (si->_flags & Item::FLG_FLIPPED) != 0);
+ 		else
+ 			surf->Paint(si->_shape, si->_frame, si->_sxBot, si->_syBot, (si->_flags & Item::FLG_FLIPPED) != 0);
++		surf->setGlowMarking(false);
+ 
+ 		// Draw wire frame footpads
+ 		if (showFootpad) {
+-- 
+2.55.0.windows.5
+

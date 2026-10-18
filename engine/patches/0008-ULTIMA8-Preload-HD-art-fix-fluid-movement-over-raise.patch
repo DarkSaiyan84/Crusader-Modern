@@ -1,0 +1,280 @@
+From b09df3572431c5efd43c9bf983d761074814386d Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 18:14:35 +1100
+Subject: [PATCH 08/32] ULTIMA8: Preload HD art; fix fluid movement over raised
+ floor pieces
+
+- HDShapeCache no longer flushes everything when full (which re-decoded
+  every visible frame at once and froze the game for up to a second).
+  Frames stay decoded; spare main-loop time preloads frames, starting with
+  the rest of any shape just seen (animations, explosions).
+- Scaled frame cache limit raised to 1 GB.
+- Fluid movement falls back to scanForValidPosition (small adjustments
+  only) so the avatar can cross floor pieces at odd heights, like the
+  hazard stripes on the first level.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/ultima8/gfx/hd_shape_cache.cpp | 87 ++++++++++++++-----
+ engines/ultima/ultima8/gfx/hd_shape_cache.h   | 19 +++-
+ engines/ultima/ultima8/gfx/render_surface.cpp |  2 +-
+ engines/ultima/ultima8/ultima8.cpp            |  5 ++
+ .../world/actors/cru_avatar_mover_process.cpp | 23 ++++-
+ 5 files changed, 110 insertions(+), 26 deletions(-)
+
+diff --git a/engines/ultima/ultima8/gfx/hd_shape_cache.cpp b/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+index 6e70e6c7..98083f8a 100644
+--- a/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
++++ b/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+@@ -21,8 +21,10 @@
+ 
+ #include "ultima/ultima8/gfx/hd_shape_cache.h"
+ #include "ultima/ultima8/games/game_data.h"
++#include "common/algorithm.h"
+ #include "common/archive.h"
+ #include "common/file.h"
++#include "common/system.h"
+ #include "graphics/surface.h"
+ #include "image/png.h"
+ 
+@@ -31,25 +33,75 @@ namespace Ultima8 {
+ 
+ HDShapeCache *HDShapeCache::_instance = nullptr;
+ 
+-// Decoded frames kept in memory before the cache is flushed.
+-static const uint32 HD_CACHE_LIMIT = 512 * 1024 * 1024;
++// Background preloading stops once this much is decoded (frames needed on
++// screen are still loaded). The full Crusader set is about 1.3 GB.
++static const uint64 HD_PRELOAD_LIMIT = 3ULL * 1024 * 1024 * 1024;
+ 
+ static inline uint32 hdKey(uint32 shapenum, uint32 framenum) {
+ 	return (shapenum << 16) | (framenum & 0xFFFF);
+ }
+ 
+-HDShapeCache::HDShapeCache() : _loadedBytes(0) {
++HDShapeCache::HDShapeCache() : _loadedBytes(0), _preloadPos(0) {
+ 	Common::ArchiveMemberList files;
+ 	SearchMan.listMatchingMembers(files, "hdshapes/*.png", true);
+ 	for (const auto &f : files) {
+ 		const Common::String name = f->getFileName();
+ 		uint shapenum, framenum;
+-		if (sscanf(name.c_str(), "%u_%u.png", &shapenum, &framenum) == 2)
+-			_available[hdKey(shapenum, framenum)] = true;
++		if (sscanf(name.c_str(), "%u_%u.png", &shapenum, &framenum) == 2) {
++			const uint32 key = hdKey(shapenum, framenum);
++			_available[key] = true;
++			_preloadOrder.push_back(key);
++			_framesByShape[shapenum].push_back(key);
++		}
+ 	}
++	Common::sort(_preloadOrder.begin(), _preloadOrder.end());
+ 	debug(1, "HDShapeCache: %u high resolution frames available", _available.size());
+ }
+ 
++Graphics::Surface *HDShapeCache::decode(uint32 key) {
++	const uint32 shapenum = key >> 16, framenum = key & 0xFFFF;
++	const uint32 startMs = g_system->getMillis();
++	Graphics::Surface *result = nullptr;
++	Common::File f;
++	Image::PNGDecoder png;
++	const Common::String filename = Common::String::format("hdshapes/%04u_%04u.png", shapenum, framenum);
++	if (f.open(Common::Path(filename)) && png.loadStream(f) && png.getSurface()) {
++		// Native 32-bit 0xAARRGGBB values, as RenderSurface reads them.
++		result = png.getSurface()->convertTo(Graphics::PixelFormat(4, 8, 8, 8, 8, 16, 8, 0, 24));
++		_loadedBytes += (uint64)result->w * result->h * 4;
++	} else {
++		warning("HDShapeCache: could not load %s", filename.c_str());
++		_available.erase(key);
++	}
++	_loaded[key] = result;
++	const uint32 took = g_system->getMillis() - startMs;
++	if (took >= 8)
++		debug(1, "HDShapeCache: slow load %s took %u ms", filename.c_str(), took);
++	return result;
++}
++
++void HDShapeCache::preload(uint32 budgetMs) {
++	if (_loadedBytes > HD_PRELOAD_LIMIT)
++		return;
++	const uint32 start = g_system->getMillis();
++	while (g_system->getMillis() - start < budgetMs) {
++		uint32 key;
++		if (!_priority.empty()) {
++			key = _priority.front();
++			_priority.pop_front();
++		} else if (_preloadPos < _preloadOrder.size()) {
++			key = _preloadOrder[_preloadPos++];
++			if (_preloadPos == _preloadOrder.size())
++				debug(1, "HDShapeCache: preload complete after %u ms, %u MB decoded",
++					  g_system->getMillis(), (uint32)(_loadedBytes / (1024 * 1024)));
++		} else {
++			return;
++		}
++		if (_available.contains(key) && !_loaded.contains(key))
++			decode(key);
++	}
++}
++
+ HDShapeCache::~HDShapeCache() {
+ 	clear();
+ }
+@@ -88,23 +140,16 @@ const Graphics::Surface *HDShapeCache::getFrame(uint16 flexId, uint32 shapenum,
+ 	if (it != _loaded.end())
+ 		return it->_value;
+ 
+-	if (_loadedBytes > HD_CACHE_LIMIT)
+-		clear();
+-
+-	Graphics::Surface *result = nullptr;
+-	Common::File f;
+-	Image::PNGDecoder png;
+-	const Common::String filename = Common::String::format("hdshapes/%04u_%04u.png", shapenum, framenum);
+-	if (f.open(Common::Path(filename)) && png.loadStream(f) && png.getSurface()) {
+-		// Native 32-bit 0xAARRGGBB values, as RenderSurface reads them.
+-		result = png.getSurface()->convertTo(Graphics::PixelFormat(4, 8, 8, 8, 8, 16, 8, 0, 24));
+-		_loadedBytes += result->w * result->h * 4;
+-	} else {
+-		warning("HDShapeCache: could not load %s", filename.c_str());
+-		_available.erase(key);
++	// First use of this shape: preload its other frames next, since an
++	// animation (firing, explosion...) will need them in the next moments.
++	ShapeFramesMap::iterator sf = _framesByShape.find(shapenum);
++	if (sf != _framesByShape.end()) {
++		for (const uint32 k : sf->_value)
++			_priority.push_back(k);
++		_framesByShape.erase(sf);
+ 	}
+-	_loaded[key] = result;
+-	return result;
++
++	return decode(key);
+ }
+ 
+ } // End of namespace Ultima8
+diff --git a/engines/ultima/ultima8/gfx/hd_shape_cache.h b/engines/ultima/ultima8/gfx/hd_shape_cache.h
+index 3984b444..777e25f1 100644
+--- a/engines/ultima/ultima8/gfx/hd_shape_cache.h
++++ b/engines/ultima/ultima8/gfx/hd_shape_cache.h
+@@ -22,7 +22,9 @@
+ #ifndef ULTIMA8_GFX_HD_SHAPE_CACHE_H
+ #define ULTIMA8_GFX_HD_SHAPE_CACHE_H
+ 
++#include "common/array.h"
+ #include "common/hashmap.h"
++#include "common/list.h"
+ #include "common/scummsys.h"
+ 
+ namespace Graphics {
+@@ -39,8 +41,8 @@ namespace Ultima8 {
+  * point scaled) in the game data directory:
+  *   hdshapes/<shape>_<frame>.png   (4-digit, zero padded; main shapes only)
+  *
+- * The directory is indexed once, frames are decoded on first use and kept in
+- * a size-limited cache.
++ * The directory is indexed once. Frames are decoded on first use or ahead of
++ * time by preload(), and stay in memory (the full set is about 1.3 GB).
+  */
+ class HDShapeCache {
+ public:
+@@ -57,16 +59,27 @@ public:
+ 
+ 	bool hasAny() const { return !_available.empty(); }
+ 
++	//! Decode frames ahead of use for up to budgetMs. Call when idle.
++	void preload(uint32 budgetMs);
++
+ private:
+ 	void clear();
++	Graphics::Surface *decode(uint32 key);
+ 
+ 	static HDShapeCache *_instance;
+ 
+ 	typedef Common::HashMap<uint32, bool> AvailableMap;
+ 	typedef Common::HashMap<uint32, Graphics::Surface *> SurfaceMap;
++	typedef Common::HashMap<uint32, Common::Array<uint32> > ShapeFramesMap;
+ 	AvailableMap _available;
+ 	SurfaceMap _loaded;
+-	uint32 _loadedBytes;
++	uint64 _loadedBytes;
++
++	// Preload order: frames of shapes just seen first, then everything.
++	Common::List<uint32> _priority;
++	Common::Array<uint32> _preloadOrder;
++	uint _preloadPos;
++	ShapeFramesMap _framesByShape;
+ };
+ 
+ } // End of namespace Ultima8
+diff --git a/engines/ultima/ultima8/gfx/render_surface.cpp b/engines/ultima/ultima8/gfx/render_surface.cpp
+index 730fde61..c1fd1800 100644
+--- a/engines/ultima/ultima8/gfx/render_surface.cpp
++++ b/engines/ultima/ultima8/gfx/render_surface.cpp
+@@ -724,7 +724,7 @@ struct ShapeFramePtrHash {
+ typedef Common::HashMap<const ShapeFrame *, ScaledFrame, ShapeFramePtrHash> ScaledFrameMap;
+ static ScaledFrameMap *_scaledFrames = nullptr;
+ static uint32 _scaledFrameBytes = 0;
+-static const uint32 SCALED_FRAME_LIMIT = 256 * 1024 * 1024;
++static const uint32 SCALED_FRAME_LIMIT = 1024u * 1024 * 1024;
+ 
+ static void clearScaledFrames() {
+ 	for (auto &entry : *_scaledFrames) {
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index 48e5fdab..1be7383e 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -745,6 +745,11 @@ Common::Error Ultima8Engine::runGame() {
+ 		if (_autoTest)
+ 			_autoTest->update();
+ 
++		// Use spare time to decode HD art ahead of use, so effects like
++		// explosions don't stall the first time they appear.
++		if (_renderScale == HDShapeCache::HD_SCALE)
++			HDShapeCache::get_instance()->preload(4);
++
+ 		if (_lastError.getCode() != Common::kNoError) {
+ 			return _lastError;
+ 		}
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+index 6891d79d..d42f91bf 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+@@ -804,7 +804,7 @@ bool CruAvatarMoverProcess::fluidTryMove(Actor *avatar, int32 dx, int32 dy, Dire
+ 	if (!dx && !dy)
+ 		return true;
+ 
+-	const CurrentMap *cm = World::get_instance()->getCurrentMap();
++	CurrentMap *cm = World::get_instance()->getCurrentMap();
+ 	const Point3 pt = avatar->getLocation();
+ 	int32 xd, yd, zd;
+ 	avatar->getFootpadWorld(xd, yd, zd);
+@@ -831,6 +831,27 @@ bool CruAvatarMoverProcess::fluidTryMove(Actor *avatar, int32 dx, int32 dy, Dire
+ 			}
+ 		}
+ 	}
++
++	// Fall back to the search the original animations use, which handles
++	// floor pieces at any height (e.g. raised floor markings). Only accept
++	// small adjustments so we never pop through walls.
++	int32 tx, ty, tz;
++	if (cm->scanForValidPosition(pt.x + dx, pt.y + dy, pt.z, avatar, dir, true, tx, ty, tz) &&
++		ABS(tx - (pt.x + dx)) <= 16 && ABS(ty - (pt.y + dy)) <= 16 && ABS(tz - pt.z) <= 24) {
++		avatar->collideMove(tx, ty, tz, false, true);
++		movedx = tx - pt.x;
++		movedy = ty - pt.y;
++		return true;
++	}
++
++	if (gDebugLevel >= 1) {
++		const Box target(pt.x + dx, pt.y + dy, pt.z, xd, yd, zd);
++		const PositionInfo info = cm->getPositionInfo(target, start, shapeflags, avatar->getObjId());
++		debug(1, "fluid move blocked at %d,%d,%d by %s (shape %d) valid=%d supported=%d land=%d",
++			  pt.x, pt.y, pt.z, info.blocker ? "item" : "nothing",
++			  info.blocker ? (int)info.blocker->getShape() : -1, info.valid, info.supported,
++			  info.land ? (int)info.land->getShape() : -1);
++	}
+ 	return false;
+ }
+ 
+-- 
+2.55.0.windows.5
+

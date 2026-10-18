@@ -1,0 +1,83 @@
+From 44292bf387bae0a65341e87a2ddb55da7841d15e Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 20:03:46 +1100
+Subject: [PATCH 16/32] ULTIMA8: HD mouse cursor for Crusader
+
+Mouse::update uses hdmouse/0000_<frame>.png (through HDShapeCache) as an
+alpha cursor when drawing at the HD scale and the backend supports alpha
+cursors. Paint never uses that art for other id-0 shapes (fonts).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/ultima8/gfx/hd_shape_cache.cpp |  1 +
+ engines/ultima/ultima8/gfx/render_surface.cpp |  5 +++++
+ engines/ultima/ultima8/kernel/mouse.cpp       | 11 ++++++++++-
+ 3 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/engines/ultima/ultima8/gfx/hd_shape_cache.cpp b/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+index 2b174bd2..9fc63d0d 100644
+--- a/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
++++ b/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+@@ -49,6 +49,7 @@ static const struct {
+ 	{ GameData::GUMPS, PaletteManager::Pal_Game, "hdgumps" },
+ 	{ GameData::GUMPS, PaletteManager::Pal_Misc, "hdgumps_misc" },
+ 	{ GameData::GUMPS, PaletteManager::Pal_Diff, "hdgumps_diff" },
++	{ GameData::OTHER, PaletteManager::Pal_Game, "hdmouse" }, // mouse cursor (shape 0)
+ };
+ 
+ // Key: archive (2 bits) | palette (3 bits) | shape (11 bits) | frame (16 bits)
+diff --git a/engines/ultima/ultima8/gfx/render_surface.cpp b/engines/ultima/ultima8/gfx/render_surface.cpp
+index 2cbfaa8c..75f10001 100644
+--- a/engines/ultima/ultima8/gfx/render_surface.cpp
++++ b/engines/ultima/ultima8/gfx/render_surface.cpp
+@@ -25,6 +25,7 @@
+ #include "ultima/ultima8/gfx/shape_frame.h"
+ #include "ultima/ultima8/gfx/texture.h"
+ #include "ultima/ultima8/gfx/hd_shape_cache.h"
++#include "ultima/ultima8/games/game_data.h"
+ #include "ultima/ultima8/gfx/palette_manager.h"
+ #include "common/hashmap.h"
+ #include "graphics/blit.h"
+@@ -1175,6 +1176,10 @@ bool RenderSurface::paintHD(const Shape *s, uint32 framenum, int32 x, int32 y, b
+ 	uint16 flexId;
+ 	uint32 shapenum;
+ 	s->getShapeId(flexId, shapenum);
++	// "Other" shapes (fonts...) share archive id 0 with the mouse cursor art,
++	// which is only used by the cursor code.
++	if (flexId == GameData::OTHER)
++		return false;
+ 	const Graphics::Surface *hd = cache->getFrame(flexId, shapenum, framenum, palIndex);
+ 	const ShapeFrame *frame = s->getFrame(framenum);
+ 	if (!hd || !frame)
+diff --git a/engines/ultima/ultima8/kernel/mouse.cpp b/engines/ultima/ultima8/kernel/mouse.cpp
+index 98dde744..ffcdcd68 100644
+--- a/engines/ultima/ultima8/kernel/mouse.cpp
++++ b/engines/ultima/ultima8/kernel/mouse.cpp
+@@ -27,6 +27,8 @@
+ #include "ultima/ultima.h"
+ #include "ultima/ultima8/games/game_data.h"
+ #include "ultima/ultima8/gfx/palette.h"
++#include "ultima/ultima8/gfx/palette_manager.h"
++#include "ultima/ultima8/gfx/hd_shape_cache.h"
+ #include "ultima/ultima8/gfx/render_surface.h"
+ #include "ultima/ultima8/gfx/shape.h"
+ #include "ultima/ultima8/gfx/shape_frame.h"
+@@ -602,7 +604,14 @@ void Mouse::update() {
+ 			if (frame >= 0 && (uint)frame < mouse->frameCount()) {
+ 				const ShapeFrame *f = mouse->getFrame(frame);
+ 				const int scale = Ultima8Engine::get_instance()->getRenderScale();
+-				if (scale > 1) {
++				const Graphics::Surface *hd = nullptr;
++				if (scale == HDShapeCache::HD_SCALE && g_system->hasFeature(OSystem::kFeatureCursorAlpha))
++					hd = HDShapeCache::get_instance()->getFrame(GameData::OTHER, 0, frame, PaletteManager::Pal_Game);
++				if (hd && hd->w == f->_width * scale && hd->h == f->_height * scale) {
++					// HD cursor with smooth (alpha) edges.
++					CursorMan.replaceCursor(*hd, f->_xoff * scale, f->_yoff * scale, 0);
++					debug(1, "Mouse: HD cursor frame %d", frame);
++				} else if (scale > 1) {
+ 					// Scale the cursor to match the scaled screen.
+ 					const Graphics::Surface &src = f->getSurface();
+ 					Graphics::Surface scaled;
+-- 
+2.55.0.windows.5
+

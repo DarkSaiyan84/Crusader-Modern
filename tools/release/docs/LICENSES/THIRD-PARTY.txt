@@ -1,0 +1,44 @@
+Third-party software in Crusader Modern
+=======================================
+
+Engine (CrusaderEngine.exe)
+  ScummVM (modified) ............ GNU GPL v3 or later (COPYING.txt)
+                                   Copyright (C) 2001-2026 The ScummVM Team.
+                                   The Ultima 8 / Crusader engine derives from Pentagram.
+                                   Source code of this build: see the "source" download
+                                   and the project page.
+
+Libraries shipped as DLLs in the engine folder (built by MSYS2):
+  SDL2.dll ....................... zlib licence
+  zlib1.dll ...................... zlib licence
+  libpng16-16.dll ................ libpng licence (zlib-like)
+  libjpeg-8.dll .................. IJG licence (BSD-like)
+  libfreetype-6.dll .............. FreeType Licence or GPL v2 (used under GPL v2)
+  libharfbuzz-0.dll .............. MIT (COPYING.MIT.txt)
+  libgraphite2.dll ............... LGPL v2.1 (COPYING.LGPL.txt) / MPL
+  libfribidi-0.dll ............... LGPL v2.1 (COPYING.LGPL.txt)
+  libglib-2.0-0.dll .............. LGPL v2.1 (COPYING.LGPL.txt)
+  libintl-8.dll, libiconv-2.dll .. LGPL v2.1 (COPYING.LGPL.txt)
+  libpcre2-8-0.dll ............... BSD 3-Clause (COPYING.BSD.txt)
+  libbrotlicommon/dec.dll ........ MIT (COPYING.MIT.txt)
+  libbz2-1.dll ................... bzip2 licence (BSD-like)
+  libogg-0.dll, libvorbis-0.dll,
+  libvorbisfile-3.dll,
+  libtheoradec-2.dll ............. BSD 3-Clause, Xiph.Org Foundation (COPYING.BSD.txt)
+  libFLAC.dll .................... BSD 3-Clause, Xiph.Org Foundation (COPYING.BSD.txt)
+  libmad-0.dll ................... GNU GPL v2 or later (COPYING.txt)
+  libgcc_s_seh-1.dll,
+  libstdc++-6.dll ................ GPL v3 with GCC Runtime Library Exception
+  libwinpthread-1.dll ............ MIT / BSD (mingw-w64)
+
+Installer and launcher
+  Written for this project; GPL v3 (source in the "source" download).
+
+HD artwork tools and models
+  Real-ESRGAN / realesrgan-ncnn-vulkan ... BSD 3-Clause (Xintao Wang et al.)
+  1x DitherDeleterV3 Smooth .............. WTFPL, by Mutin Choler (OpenModelDB)
+  4x Lollypop ............................ CC BY-NC-SA 4.0, by LyonHrt (OpenModelDB)
+  The HD pack is offered free and non-commercially, with credit, under the same terms.
+
+Crusader: No Remorse and Crusader: No Regret are (c) Electronic Arts / Origin Systems.
+No game files are included in Crusader Modern.

@@ -1,0 +1,96 @@
+From 2956cd727f507e0a9444c2eb05f319467934f721 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 18:35:44 +1100
+Subject: [PATCH 10/32] ULTIMA8: Don't start item drags when firing with the
+ mouse in Crusader
+
+With fluid movement and a weapon drawn, holding the left button on the
+game world fires and aims. Moving the mouse while held started dragging
+the item under the cursor, which pauses the kernel, freezing the game
+until release. Also halve the HD preload time per main-loop iteration.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/ultima8/kernel/mouse.cpp | 24 ++++++++++++++++++++++--
+ engines/ultima/ultima8/kernel/mouse.h   |  2 ++
+ engines/ultima/ultima8/ultima8.cpp      |  2 +-
+ 3 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/engines/ultima/ultima8/kernel/mouse.cpp b/engines/ultima/ultima8/kernel/mouse.cpp
+index e4ce9120..94409b0e 100644
+--- a/engines/ultima/ultima8/kernel/mouse.cpp
++++ b/engines/ultima/ultima8/kernel/mouse.cpp
+@@ -31,6 +31,7 @@
+ #include "ultima/ultima8/gfx/shape.h"
+ #include "ultima/ultima8/gfx/shape_frame.h"
+ #include "ultima/ultima8/gumps/gump.h"
++#include "ultima/ultima8/gumps/game_map_gump.h"
+ #include "ultima/ultima8/kernel/kernel.h"
+ #include "ultima/ultima8/misc/direction_util.h"
+ #include "ultima/ultima8/world/actors/avatar_mover_process.h"
+@@ -350,8 +351,8 @@ void Mouse::setMouseCoords(int mx, int my) {
+ 		if (_mouseButton[BUTTON_LEFT].isState(MBS_DOWN)) {
+ 			int startx = _mouseButton[BUTTON_LEFT]._downPoint.x;
+ 			int starty = _mouseButton[BUTTON_LEFT]._downPoint.y;
+-			if (ABS(startx - mx) > 2 ||
+-				ABS(starty - my) > 2) {
++			if ((ABS(startx - mx) > 2 || ABS(starty - my) > 2) &&
++				!isCombatFireClick(startx, starty)) {
+ 				startDragging(startx, starty);
+ 			}
+ 		}
+@@ -382,6 +383,25 @@ void Mouse::popMouseCursor() {
+ 	update();
+ }
+ 
++bool Mouse::isCombatFireClick(int startx, int starty) const {
++	// With Crusader's fluid movement, holding the left button on the game
++	// world with a weapon drawn fires and aims. Moving the mouse must not
++	// start dragging whatever is under the cursor, which pauses the game.
++	if (!GAME_IS_CRUSADER || !ConfMan.hasKey("fluid_movement") || !ConfMan.getBool("fluid_movement"))
++		return false;
++	const MainActor *av = getMainActor();
++	if (!av || !av->isInCombat())
++		return false;
++
++	Ultima8Engine *engine = Ultima8Engine::get_instance();
++	const ObjId id = engine->getDesktopGump()->TraceObjId(startx, starty);
++	const GameMapGump *map = engine->getGameMapGump();
++	if (map && id == map->getObjId())
++		return true;
++	const Item *item = getItem(id);
++	return item && !item->getParent();
++}
++
+ void Mouse::startDragging(int startx, int starty) {
+ 	setDraggingOffset(0, 0); // initialize
+ 
+diff --git a/engines/ultima/ultima8/kernel/mouse.h b/engines/ultima/ultima8/kernel/mouse.h
+index 712fb688..48c6d41d 100644
+--- a/engines/ultima/ultima8/kernel/mouse.h
++++ b/engines/ultima/ultima8/kernel/mouse.h
+@@ -125,6 +125,8 @@ private:
+ 	int _runThreshold;
+ private:
+ 	void startDragging(int mx, int my);
++	//! A held left click on the game world that should fire, not drag (Crusader fluid movement)
++	bool isCombatFireClick(int startx, int starty) const;
+ 	void moveDragging(int mx, int my);
+ 	void stopDragging(int mx, int my);
+ 	int mouseFrameForDir(Direction mousedir) const;
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index 1be7383e..a431479d 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -748,7 +748,7 @@ Common::Error Ultima8Engine::runGame() {
+ 		// Use spare time to decode HD art ahead of use, so effects like
+ 		// explosions don't stall the first time they appear.
+ 		if (_renderScale == HDShapeCache::HD_SCALE)
+-			HDShapeCache::get_instance()->preload(4);
++			HDShapeCache::get_instance()->preload(2);
+ 
+ 		if (_lastError.getCode() != Common::kNoError) {
+ 			return _lastError;
+-- 
+2.55.0.windows.5
+

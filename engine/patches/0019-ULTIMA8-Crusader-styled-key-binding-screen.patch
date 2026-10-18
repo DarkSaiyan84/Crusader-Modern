@@ -1,0 +1,859 @@
+From db32469c1ec44226a99b83f0731a1274193192dc Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 20:35:31 +1100
+Subject: [PATCH 19/32] ULTIMA8: Crusader styled key binding screen
+
+Shares the panel style with the save and options screens.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/module.mk                      |   1 +
+ .../ultima/ultima8/gumps/cru_keys_gump.cpp    | 452 ++++++++++++++++++
+ engines/ultima/ultima8/gumps/cru_keys_gump.h  |  97 ++++
+ .../ultima/ultima8/gumps/cru_options_gump.cpp |  42 +-
+ .../ultima/ultima8/gumps/cru_panel_style.h    |  86 ++++
+ .../ultima/ultima8/gumps/cru_save_gump.cpp    |  38 +-
+ 6 files changed, 647 insertions(+), 69 deletions(-)
+ create mode 100644 engines/ultima/ultima8/gumps/cru_keys_gump.cpp
+ create mode 100644 engines/ultima/ultima8/gumps/cru_keys_gump.h
+ create mode 100644 engines/ultima/ultima8/gumps/cru_panel_style.h
+
+diff --git a/engines/ultima/module.mk b/engines/ultima/module.mk
+index 40f53005..91402fb3 100644
+--- a/engines/ultima/module.mk
++++ b/engines/ultima/module.mk
+@@ -497,6 +497,7 @@ MODULE_OBJS += \
+ 	ultima8/gumps/cru_health_gump.o \
+ 	ultima8/gumps/cru_inventory_gump.o \
+ 	ultima8/gumps/cru_menu_gump.o \
++	ultima8/gumps/cru_keys_gump.o \
+ 	ultima8/gumps/cru_options_gump.o \
+ 	ultima8/gumps/cru_save_gump.o \
+ 	ultima8/gumps/cru_pickup_area_gump.o \
+diff --git a/engines/ultima/ultima8/gumps/cru_keys_gump.cpp b/engines/ultima/ultima8/gumps/cru_keys_gump.cpp
+new file mode 100644
+index 00000000..d00f104a
+--- /dev/null
++++ b/engines/ultima/ultima8/gumps/cru_keys_gump.cpp
+@@ -0,0 +1,452 @@
++/* ScummVM - Graphic Adventure Engine
++ *
++ * ScummVM is the legal property of its developers, whose names
++ * are too numerous to list here. Please refer to the COPYRIGHT
++ * file distributed with this source distribution.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "ultima/ultima8/gumps/cru_keys_gump.h"
++#include "ultima/ultima8/gumps/cru_options_gump.h"
++#include "ultima/ultima8/gumps/cru_panel_style.h"
++
++#include "backends/keymapper/action.h"
++#include "backends/keymapper/input-watcher.h"
++#include "backends/keymapper/keymap.h"
++#include "backends/keymapper/keymapper.h"
++#include "backends/keymapper/standard-actions.h"
++#include "common/algorithm.h"
++#include "common/config-manager.h"
++#include "common/events.h"
++#include "common/system.h"
++#include "ultima/ultima8/kernel/mouse.h"
++#include "ultima/ultima8/ultima8.h"
++
++namespace Ultima {
++namespace Ultima8 {
++
++DEFINE_RUNTIME_CLASSTYPE_CODE(CruKeysGump)
++
++using namespace CruPanel;
++
++static const int ROW_H = 26;
++static const int ACTION_W = 250;
++static const int KEY1_X = MARGIN + 270;
++static const int KEY_W = 140;
++static const int KEY2_X = KEY1_X + KEY_W + 4;
++static const int NAV_Y = PANEL_H - 40;
++
++// Wait before listening, so the release of the key that started the
++// capture isn't taken as the new binding.
++static const uint32 CAPTURE_DELAY = 250;
++static const uint32 CAPTURE_TIMEOUT = 6000;
++
++static bool inputLess(const Common::HardwareInput &a, const Common::HardwareInput &b) {
++	if (a.type != b.type)
++		return a.type < b.type;
++	return a.id.compareTo(b.id) < 0;
++}
++
++static Common::String inputName(const Common::HardwareInput &input) {
++	Common::String name = input.description.encode();
++	name.toUppercase();
++	if (input.type == Common::kHardwareInputTypeJoystickButton ||
++		input.type == Common::kHardwareInputTypeJoystickHalfAxis)
++		name = "PAD " + name;
++	return name;
++}
++
++CruKeysGump::CruKeysGump()
++	: ModalGump(0, 0, PANEL_W, PANEL_H, 0, FLAG_DONT_SAVE), _keymap(nullptr), _watcher(nullptr),
++	  _page(0), _selected(0), _column(0), _capturing(-1), _captureStart(0), _watchStarted(false) {
++	Mouse::get_instance()->pushMouseCursor(Mouse::MOUSE_HAND);
++}
++
++CruKeysGump::~CruKeysGump() {
++	delete _watcher;
++}
++
++void CruKeysGump::InitGump(Gump *newparent, bool take_focus) {
++	ModalGump::InitGump(newparent, take_focus);
++
++	Common::EventManager *eventMan = g_system->getEventManager();
++	Common::Keymapper *keymapper = eventMan->getKeymapper();
++	// The main game keymap; the cheat and debug ones stay hidden.
++	for (Common::Keymap *km : keymapper->getKeymaps()) {
++		if (km->getType() == Common::Keymap::kKeymapTypeGame && !km->getId().hasPrefix("ultima8_")) {
++			_keymap = km;
++			break;
++		}
++	}
++	if (_keymap) {
++		for (Common::Action *act : _keymap->getActions()) {
++			const Common::String id = act->id;
++			// Leave the mouse buttons alone, or the menus become unusable.
++			if (id == Common::kStandardActionLeftClick || id == Common::kStandardActionRightClick)
++				continue;
++			// Actions unused in this control scheme (no default and no key).
++			if (act->getDefaultInputMapping().empty() && _keymap->getActionMapping(act).empty())
++				continue;
++			_actions.push_back(act);
++		}
++	}
++	_watcher = new Common::InputWatcher(eventMan->getEventDispatcher(), keymapper);
++}
++
++void CruKeysGump::Close(bool no_del) {
++	stopCapture();
++	Gump *options = Ultima8Engine::get_instance()->getDesktopGump()->FindGump<CruOptionsGump>();
++	if (options)
++		options->UnhideGump();
++	Mouse::get_instance()->popMouseCursor();
++	ModalGump::Close(no_del);
++}
++
++int CruKeysGump::numPages() const {
++	return MAX<int>(1, (_actions.size() + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE);
++}
++
++Common::Array<Common::HardwareInput> CruKeysGump::inputsFor(int action) const {
++	Common::Array<Common::HardwareInput> inputs = _keymap->getActionMapping(_actions[action]);
++	Common::sort(inputs.begin(), inputs.end(), inputLess);
++	return inputs;
++}
++
++void CruKeysGump::run() {
++	ModalGump::run();
++	if (_capturing < 0)
++		return;
++
++	const uint32 now = g_system->getMillis();
++	if (now - _captureStart < CAPTURE_DELAY)
++		return;
++	if (!_watchStarted) {
++		_watchStarted = true;
++		_watcher->startWatching();
++		return;
++	}
++
++	// The watcher stops by itself once it has an input.
++	const Common::HardwareInput input = _watcher->checkForCapturedInput();
++	if (input.type != Common::kHardwareInputTypeInvalid) {
++		const int action = _capturing;
++		_capturing = -1;
++		// Escape cancels rather than binding.
++		if (input.type == Common::kHardwareInputTypeKeyboard && input.key.keycode == Common::KEYCODE_ESCAPE)
++			_message = "CANCELLED";
++		else
++			bind(action, _column, input);
++	} else if (now - _captureStart > CAPTURE_TIMEOUT) {
++		stopCapture();
++		_message = "NO KEY PRESSED";
++	}
++}
++
++void CruKeysGump::PaintThis(RenderSurface *surf, int32 lerp_factor, bool scaled) {
++	drawPanel(surf, "CONTROLS");
++	drawText(surf, FONT_TEXT, Common::String::format("PAGE %d OF %d", _page + 1, numPages()),
++			 PANEL_W - MARGIN - 200, 26, 200, Font::TEXT_RIGHT);
++
++	if (!_keymap) {
++		drawText(surf, FONT_TEXT, "NO CONTROLS FOUND", MARGIN, LIST_Y);
++		return;
++	}
++
++	drawText(surf, FONT_TEXT, "ACTION", MARGIN, LIST_Y, 0, Font::TEXT_LEFT, COL_DIM);
++	drawText(surf, FONT_TEXT, "KEY", KEY1_X, LIST_Y, 0, Font::TEXT_LEFT, COL_DIM);
++	drawText(surf, FONT_TEXT, "ALTERNATE", KEY2_X, LIST_Y, 0, Font::TEXT_LEFT, COL_DIM);
++
++	const int top = LIST_Y + 22;
++	for (int row = 0; row < ROWS_PER_PAGE; row++) {
++		const int action = actionFor(row);
++		if (action >= (int)_actions.size())
++			break;
++		const int y = top + row * ROW_H;
++		const bool sel = row == _selected;
++		if (sel) {
++			surf->fillBlended(COL_ROW, Common::Rect32(MARGIN - 4, y - 5, PANEL_W - MARGIN, y + ROW_H - 7));
++			const int cx = _column ? KEY2_X : KEY1_X;
++			surf->frameRect32(COL_ROW_LINE, Common::Rect32(cx - 4, y - 4, cx + KEY_W - 4, y + ROW_H - 8));
++		}
++		surf->drawLine32(COL_ROW_LINE, MARGIN, y + ROW_H - 6, PANEL_W - MARGIN - 4, y + ROW_H - 6);
++
++		const int font = sel ? FONT_HILITE : FONT_TEXT;
++		Common::String desc = _actions[action]->description.encode();
++		desc.toUppercase();
++		drawText(surf, font, desc, MARGIN, y, ACTION_W);
++
++		const Common::Array<Common::HardwareInput> inputs = inputsFor(action);
++		for (int col = 0; col < 2; col++) {
++			const int x = col ? KEY2_X : KEY1_X;
++			if (_capturing == action && _column == col)
++				drawText(surf, FONT_HILITE, "PRESS A KEY", x, y, KEY_W - 8);
++			else if (col < (int)inputs.size())
++				drawText(surf, font, inputName(inputs[col]), x, y, KEY_W - 8);
++			else
++				drawText(surf, font, "--", x, y, 0, Font::TEXT_LEFT, COL_DIM);
++		}
++	}
++
++	const char *hint = _capturing >= 0 ? "PRESS THE NEW KEY OR BUTTON  -  ESC TO CANCEL"
++					 : "ENTER TO CHANGE  -  DELETE TO CLEAR";
++	drawText(surf, FONT_TEXT, _message.empty() ? Common::String(hint) : _message,
++			 MARGIN, NAV_Y - 30, 0, Font::TEXT_LEFT, _message.empty() ? COL_DIM : 0);
++
++	surf->drawLine32(COL_FRAME_DIM, MARGIN, NAV_Y - 10, PANEL_W - MARGIN, NAV_Y - 10);
++	drawText(surf, FONT_TEXT, "< PREV", MARGIN, NAV_Y, 0, Font::TEXT_LEFT, _page > 0 ? 0 : COL_DIM);
++	drawText(surf, FONT_TEXT, "NEXT >", MARGIN + 120, NAV_Y, 0, Font::TEXT_LEFT,
++			 _page < numPages() - 1 ? 0 : COL_DIM);
++	drawText(surf, FONT_TEXT, "RESET ALL", MARGIN + 270, NAV_Y);
++	drawText(surf, FONT_HILITE, "BACK", PANEL_W - MARGIN - 60, NAV_Y, 60, Font::TEXT_RIGHT);
++}
++
++int CruKeysGump::hitTest(int32 mx, int32 my, int *column) const {
++	const int top = LIST_Y + 22;
++	if (mx >= MARGIN - 4 && mx < PANEL_W - MARGIN && my >= top - 5 && my < top - 5 + ROWS_PER_PAGE * ROW_H) {
++		const int row = (my - (top - 5)) / ROW_H;
++		if (actionFor(row) < (int)_actions.size()) {
++			if (column)
++				*column = mx >= KEY2_X - 4 ? 1 : (mx >= KEY1_X - 4 ? 0 : -1);
++			return row;
++		}
++	}
++	if (my >= NAV_Y - 6 && my < NAV_Y + 20) {
++		if (mx >= MARGIN - 4 && mx < MARGIN + 80)
++			return HIT_PREV;
++		if (mx >= MARGIN + 110 && mx < MARGIN + 200)
++			return HIT_NEXT;
++		if (mx >= MARGIN + 260 && mx < MARGIN + 370)
++			return HIT_RESET;
++		if (mx >= PANEL_W - 110 && mx < PANEL_W - 10)
++			return HIT_BACK;
++	}
++	return HIT_NONE;
++}
++
++Gump *CruKeysGump::onMouseMotion(int32 mx, int32 my) {
++	Gump *handled = ModalGump::onMouseMotion(mx, my);
++	if (_capturing < 0) {
++		ParentToGump(mx, my);
++		int column = -1;
++		const int hit = hitTest(mx, my, &column);
++		if (hit >= 0 && hit < ROWS_PER_PAGE) {
++			_selected = hit;
++			if (column >= 0)
++				_column = column;
++		}
++	}
++	return handled;
++}
++
++void CruKeysGump::onMouseClick(int button, int32 mx, int32 my) {
++	if (button != Mouse::BUTTON_LEFT || _capturing >= 0)
++		return;
++	ParentToGump(mx, my);
++	int column = -1;
++	const int hit = hitTest(mx, my, &column);
++	_message.clear();
++	if (hit == HIT_PREV) {
++		changePage(-1);
++	} else if (hit == HIT_NEXT) {
++		changePage(1);
++	} else if (hit == HIT_RESET) {
++		resetAll();
++	} else if (hit == HIT_BACK) {
++		Close();
++	} else if (hit >= 0) {
++		_selected = hit;
++		_column = MAX(column, 0);
++		startCapture();
++	}
++}
++
++void CruKeysGump::onMouseDouble(int button, int32 mx, int32 my) {
++	onMouseClick(button, mx, my);
++}
++
++void CruKeysGump::changePage(int delta) {
++	const int page = _page + delta;
++	if (page < 0 || page >= numPages())
++		return;
++	_page = page;
++	const int rows = MIN<int>(ROWS_PER_PAGE, _actions.size() - _page * ROWS_PER_PAGE);
++	_selected = MIN(_selected, rows - 1);
++}
++
++void CruKeysGump::startCapture() {
++	if (actionFor(_selected) >= (int)_actions.size())
++		return;
++	_capturing = actionFor(_selected);
++	_captureStart = g_system->getMillis();
++	_watchStarted = false;
++	_message.clear();
++}
++
++void CruKeysGump::stopCapture() {
++	_capturing = -1;
++	if (_watcher && _watcher->isWatching())
++		_watcher->stopWatching();
++}
++
++void CruKeysGump::bind(int action, int column, const Common::HardwareInput &input) {
++	// An input can only do one thing: take it away from any other action.
++	for (uint i = 0; i < _actions.size(); i++) {
++		if ((int)i == action)
++			continue;
++		Common::Array<Common::HardwareInput> others = inputsFor(i);
++		bool found = false;
++		for (uint j = 0; j < others.size(); j++) {
++			if (others[j].id == input.id) {
++				others.remove_at(j);
++				found = true;
++				break;
++			}
++		}
++		if (found) {
++			_keymap->unregisterMapping(_actions[i]);
++			for (const auto &hw : others)
++				_keymap->registerMapping(_actions[i], hw);
++			Common::String desc = _actions[i]->description.encode();
++			desc.toUppercase();
++			_message = Common::String::format("%s WAS UNBOUND FROM %s", inputName(input).c_str(), desc.c_str());
++		}
++	}
++
++	Common::Array<Common::HardwareInput> inputs = inputsFor(action);
++	for (uint j = 0; j < inputs.size(); j++) {
++		if (inputs[j].id == input.id) {
++			inputs.remove_at(j);
++			break;
++		}
++	}
++	if (column < (int)inputs.size())
++		inputs[column] = input;
++	else
++		inputs.push_back(input);
++
++	_keymap->unregisterMapping(_actions[action]);
++	for (const auto &hw : inputs)
++		_keymap->registerMapping(_actions[action], hw);
++	save();
++}
++
++void CruKeysGump::clearBinding(int action) {
++	if (action >= (int)_actions.size())
++		return;
++	Common::Array<Common::HardwareInput> inputs = inputsFor(action);
++	if (_column < (int)inputs.size())
++		inputs.remove_at(_column);
++	_keymap->unregisterMapping(_actions[action]);
++	for (const auto &hw : inputs)
++		_keymap->registerMapping(_actions[action], hw);
++	save();
++}
++
++void CruKeysGump::resetAll() {
++	for (Common::Action *act : _keymap->getActions())
++		_keymap->resetMapping(act);
++	save();
++	_message = "ALL CONTROLS RESET TO DEFAULTS";
++}
++
++void CruKeysGump::save() {
++	_keymap->saveMappings();
++	ConfMan.flushToDisk();
++}
++
++bool CruKeysGump::OnKeyDown(int key, int mod) {
++	if (_capturing >= 0 || !_keymap)
++		return true;
++	_message.clear();
++	const int rows = MIN<int>(ROWS_PER_PAGE, _actions.size() - _page * ROWS_PER_PAGE);
++
++	switch (key) {
++	case Common::KEYCODE_ESCAPE:
++	case Common::KEYCODE_BACKSPACE:
++		Close();
++		break;
++	case Common::KEYCODE_UP:
++	case Common::KEYCODE_KP8:
++		if (_selected > 0) {
++			_selected--;
++		} else if (_page > 0) {
++			changePage(-1);
++			_selected = ROWS_PER_PAGE - 1;
++		}
++		break;
++	case Common::KEYCODE_DOWN:
++	case Common::KEYCODE_KP2:
++		if (_selected < rows - 1) {
++			_selected++;
++		} else if (_page < numPages() - 1) {
++			changePage(1);
++			_selected = 0;
++		}
++		break;
++	case Common::KEYCODE_LEFT:
++	case Common::KEYCODE_KP4:
++		_column = 0;
++		break;
++	case Common::KEYCODE_RIGHT:
++	case Common::KEYCODE_KP6:
++		_column = 1;
++		break;
++	case Common::KEYCODE_PAGEUP:
++		changePage(-1);
++		break;
++	case Common::KEYCODE_PAGEDOWN:
++		changePage(1);
++		break;
++	case Common::KEYCODE_DELETE:
++		clearBinding(actionFor(_selected));
++		break;
++	case Common::KEYCODE_RETURN:
++	case Common::KEYCODE_KP_ENTER:
++	case Common::KEYCODE_SPACE:
++		startCapture();
++		break;
++	default:
++		break;
++	}
++	return true;
++}
++
++bool CruKeysGump::OnTextInput(int unicode) {
++	return true;
++}
++
++//static
++void CruKeysGump::show() {
++	// Only one panel at a time, they're see-through.
++	Gump *options = Ultima8Engine::get_instance()->getDesktopGump()->FindGump<CruOptionsGump>();
++	if (options)
++		options->HideGump();
++	CruKeysGump *gump = new CruKeysGump();
++	gump->InitGump(nullptr);
++	gump->setRelativePosition(CENTER);
++}
++
++bool CruKeysGump::loadData(Common::ReadStream *rs, uint32 version) {
++	warning("Trying to load ModalGump");
++	return false;
++}
++
++void CruKeysGump::saveData(Common::WriteStream *ws) {
++	warning("Trying to save ModalGump");
++}
++
++} // End of namespace Ultima8
++} // End of namespace Ultima
+diff --git a/engines/ultima/ultima8/gumps/cru_keys_gump.h b/engines/ultima/ultima8/gumps/cru_keys_gump.h
+new file mode 100644
+index 00000000..2b4ff7ca
+--- /dev/null
++++ b/engines/ultima/ultima8/gumps/cru_keys_gump.h
+@@ -0,0 +1,97 @@
++/* ScummVM - Graphic Adventure Engine
++ *
++ * ScummVM is the legal property of its developers, whose names
++ * are too numerous to list here. Please refer to the COPYRIGHT
++ * file distributed with this source distribution.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#ifndef ULTIMA8_GUMPS_CRUKEYSGUMP_H
++#define ULTIMA8_GUMPS_CRUKEYSGUMP_H
++
++#include "ultima/ultima8/gumps/modal_gump.h"
++#include "backends/keymapper/hardware-input.h"
++
++namespace Common {
++struct Action;
++class InputWatcher;
++class Keymap;
++}
++
++namespace Ultima {
++namespace Ultima8 {
++
++/**
++ * Crusader styled key binding screen. Each game action can have two
++ * inputs (keys, mouse or controller buttons).
++ */
++class CruKeysGump : public ModalGump {
++public:
++	ENABLE_RUNTIME_CLASSTYPE()
++
++	CruKeysGump();
++	~CruKeysGump() override;
++
++	void InitGump(Gump *newparent, bool take_focus = true) override;
++	void Close(bool no_del = false) override;
++	void run() override;
++
++	void PaintThis(RenderSurface *surf, int32 lerp_factor, bool scaled) override;
++
++	Gump *onMouseMotion(int32 mx, int32 my) override;
++	void onMouseClick(int button, int32 mx, int32 my) override;
++	void onMouseDouble(int button, int32 mx, int32 my) override;
++	bool OnKeyDown(int key, int mod) override;
++	bool OnTextInput(int unicode) override;
++
++	static void show();
++
++	bool loadData(Common::ReadStream *rs, uint32 version);
++	void saveData(Common::WriteStream *ws) override;
++
++	static const int ROWS_PER_PAGE = 10;
++
++private:
++	Common::Keymap *_keymap;
++	Common::Array<Common::Action *> _actions;
++	Common::InputWatcher *_watcher;
++	int _page;
++	int _selected;    //!< row on the page
++	int _column;      //!< 0 or 1: which binding of the row
++	int _capturing;   //!< action index being bound, -1 when not
++	uint32 _captureStart;
++	bool _watchStarted;
++	Common::String _message;
++
++	enum HitArea { HIT_NONE = -1, HIT_PREV = 1000, HIT_NEXT, HIT_RESET, HIT_BACK };
++
++	int numPages() const;
++	int actionFor(int row) const { return _page * ROWS_PER_PAGE + row; }
++	Common::Array<Common::HardwareInput> inputsFor(int action) const;
++	int hitTest(int32 mx, int32 my, int *column) const;
++	void changePage(int delta);
++	void startCapture();
++	void stopCapture();
++	void bind(int action, int column, const Common::HardwareInput &input);
++	void clearBinding(int action);
++	void resetAll();
++	void save();
++};
++
++} // End of namespace Ultima8
++} // End of namespace Ultima
++
++#endif
+diff --git a/engines/ultima/ultima8/gumps/cru_options_gump.cpp b/engines/ultima/ultima8/gumps/cru_options_gump.cpp
+index 444d874d..166fb8f2 100644
+--- a/engines/ultima/ultima8/gumps/cru_options_gump.cpp
++++ b/engines/ultima/ultima8/gumps/cru_options_gump.cpp
+@@ -20,6 +20,8 @@
+  */
+ 
+ #include "ultima/ultima8/gumps/cru_options_gump.h"
++#include "ultima/ultima8/gumps/cru_keys_gump.h"
++#include "ultima/ultima8/gumps/cru_panel_style.h"
+ 
+ #include "common/config-manager.h"
+ #include "ultima/ultima8/gfx/fonts/font.h"
+@@ -35,25 +37,15 @@ namespace Ultima8 {
+ 
+ DEFINE_RUNTIME_CLASSTYPE_CODE(CruOptionsGump)
+ 
+-static const int FONT_TEXT = 6;
+-static const int FONT_HILITE = 15;
+-static const int FONT_TITLE = 14;
++using namespace CruPanel;
++
+ 
+-static const int PANEL_W = 600;
+-static const int PANEL_H = 420;
+ static const int LIST_X = 24;
+-static const int LIST_Y = 64;
+ static const int LIST_W = PANEL_W - 48;
+ static const int VALUE_X = 300;
+ static const int ROW_H = 30;
+ static const int BAR_W = 200;
+ 
+-static const uint32 COL_PANEL = TEX32_PACK_RGBA(6, 10, 22, 232);
+-static const uint32 COL_FRAME = TEX32_PACK_RGB(190, 24, 24);
+-static const uint32 COL_FRAME_DIM = TEX32_PACK_RGB(90, 14, 14);
+-static const uint32 COL_ROW = TEX32_PACK_RGBA(40, 160, 40, 70);
+-static const uint32 COL_ROW_LINE = TEX32_PACK_RGB(20, 70, 20);
+-static const uint32 COL_DIM = TEX32_PACK_RGBA(6, 10, 22, 150);
+ static const uint32 COL_BAR = TEX32_PACK_RGB(40, 200, 40);
+ static const uint32 COL_BAR_BACK = TEX32_PACK_RGB(10, 40, 10);
+ 
+@@ -76,27 +68,13 @@ static const struct Option {
+ 	{ "MUSIC VOLUME", "music_volume", OPT_VOLUME, true, false, nullptr, nullptr },
+ 	{ "EFFECTS VOLUME", "sfx_volume", OPT_VOLUME, true, false, nullptr, nullptr },
+ 	{ "SPEECH VOLUME", "speech_volume", OPT_VOLUME, true, false, nullptr, nullptr },
+-	{ "CONTROLS AND KEY BINDINGS", nullptr, OPT_ACTION, false, false, nullptr, nullptr },
++	{ "CONTROLS AND KEYS", nullptr, OPT_ACTION, false, false, nullptr, nullptr },
+ 	{ "BACK", nullptr, OPT_ACTION, false, false, nullptr, nullptr },
+ };
+ static const int NUM_OPTIONS = ARRAYSIZE(OPTIONS);
+ static const int OPTION_CONTROLS = NUM_OPTIONS - 2;
+ static const int OPTION_BACK = NUM_OPTIONS - 1;
+ 
+-static void drawText(RenderSurface *surf, int fontnum, const Common::String &text, int x, int y,
+-					 int width = 0, Font::TextAlign align = Font::TEXT_LEFT, uint32 blend = 0) {
+-	Font *font = FontManager::get_instance()->getGameFont(fontnum, true);
+-	if (!font || text.empty())
+-		return;
+-	unsigned int remaining;
+-	RenderedText *rt = font->renderText(text, remaining, width, 0, align);
+-	if (blend)
+-		rt->drawBlended(surf, x, y, blend);
+-	else
+-		rt->draw(surf, x, y);
+-	delete rt;
+-}
+-
+ static bool getOn(const Option &opt) {
+ 	if (opt.kind == OPT_SCALE)
+ 		return !ConfMan.hasKey(opt.key) || ConfMan.getInt(opt.key) > 1;
+@@ -126,13 +104,7 @@ void CruOptionsGump::Close(bool no_del) {
+ }
+ 
+ void CruOptionsGump::PaintThis(RenderSurface *surf, int32 lerp_factor, bool scaled) {
+-	const Common::Rect32 panel(0, 0, PANEL_W, PANEL_H);
+-	surf->fillBlended(COL_PANEL, panel);
+-	surf->frameRect32(COL_FRAME, panel);
+-	surf->frameRect32(COL_FRAME_DIM, Common::Rect32(3, 3, PANEL_W - 3, PANEL_H - 3));
+-
+-	drawText(surf, FONT_TITLE, "OPTIONS", LIST_X, 18);
+-	surf->drawLine32(COL_FRAME_DIM, LIST_X, LIST_Y - 8, PANEL_W - 24, LIST_Y - 8);
++	drawPanel(surf, "OPTIONS");
+ 
+ 	for (int i = 0; i < NUM_OPTIONS; i++) {
+ 		const Option &opt = OPTIONS[i];
+@@ -270,7 +242,7 @@ void CruOptionsGump::activate(int option) {
+ 	if (option == OPTION_BACK) {
+ 		Close();
+ 	} else if (option == OPTION_CONTROLS) {
+-		Ultima8Engine::get_instance()->openConfigDialog();
++		CruKeysGump::show();
+ 	} else {
+ 		change(option, 1);
+ 	}
+diff --git a/engines/ultima/ultima8/gumps/cru_panel_style.h b/engines/ultima/ultima8/gumps/cru_panel_style.h
+new file mode 100644
+index 00000000..e56b66fd
+--- /dev/null
++++ b/engines/ultima/ultima8/gumps/cru_panel_style.h
+@@ -0,0 +1,86 @@
++/* ScummVM - Graphic Adventure Engine
++ *
++ * ScummVM is the legal property of its developers, whose names
++ * are too numerous to list here. Please refer to the COPYRIGHT
++ * file distributed with this source distribution.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#ifndef ULTIMA8_GUMPS_CRUPANELSTYLE_H
++#define ULTIMA8_GUMPS_CRUPANELSTYLE_H
++
++#include "ultima/ultima8/gfx/fonts/font.h"
++#include "ultima/ultima8/gfx/fonts/font_manager.h"
++#include "ultima/ultima8/gfx/fonts/rendered_text.h"
++#include "ultima/ultima8/gfx/render_surface.h"
++#include "ultima/ultima8/gfx/texture.h"
++
++namespace Ultima {
++namespace Ultima8 {
++
++/**
++ * Shared look of the Crusader styled menu screens (save/load, options, keys):
++ * a dark translucent panel with a red frame and green terminal text.
++ */
++namespace CruPanel {
++
++// Green and yellow terminal fonts from the HUD, large orange titles.
++static const int FONT_TEXT = 6;
++static const int FONT_HILITE = 15;
++static const int FONT_TITLE = 14;
++
++static const int PANEL_W = 600;
++static const int PANEL_H = 420;
++static const int MARGIN = 24;
++static const int LIST_Y = 64;
++
++static const uint32 COL_PANEL = TEX32_PACK_RGBA(6, 10, 22, 232);
++static const uint32 COL_FRAME = TEX32_PACK_RGB(190, 24, 24);
++static const uint32 COL_FRAME_DIM = TEX32_PACK_RGB(90, 14, 14);
++static const uint32 COL_ROW = TEX32_PACK_RGBA(40, 160, 40, 70);
++static const uint32 COL_ROW_LINE = TEX32_PACK_RGB(20, 70, 20);
++static const uint32 COL_DIM = TEX32_PACK_RGBA(6, 10, 22, 150);
++
++inline void drawText(RenderSurface *surf, int fontnum, const Common::String &text, int x, int y,
++					 int width = 0, Font::TextAlign align = Font::TEXT_LEFT, uint32 blend = 0) {
++	Font *font = FontManager::get_instance()->getGameFont(fontnum, true);
++	if (!font || text.empty())
++		return;
++	unsigned int remaining;
++	RenderedText *rt = font->renderText(text, remaining, width, 0, align);
++	if (blend)
++		rt->drawBlended(surf, x, y, blend);
++	else
++		rt->draw(surf, x, y);
++	delete rt;
++}
++
++//! Panel background, frame, title and the rule under it.
++inline void drawPanel(RenderSurface *surf, const Common::String &title) {
++	const Common::Rect32 panel(0, 0, PANEL_W, PANEL_H);
++	surf->fillBlended(COL_PANEL, panel);
++	surf->frameRect32(COL_FRAME, panel);
++	surf->frameRect32(COL_FRAME_DIM, Common::Rect32(3, 3, PANEL_W - 3, PANEL_H - 3));
++	drawText(surf, FONT_TITLE, title, MARGIN, 18);
++	surf->drawLine32(COL_FRAME_DIM, MARGIN, LIST_Y - 8, PANEL_W - MARGIN, LIST_Y - 8);
++}
++
++} // End of namespace CruPanel
++
++} // End of namespace Ultima8
++} // End of namespace Ultima
++
++#endif
+diff --git a/engines/ultima/ultima8/gumps/cru_save_gump.cpp b/engines/ultima/ultima8/gumps/cru_save_gump.cpp
+index 426b36f0..1217330f 100644
+--- a/engines/ultima/ultima8/gumps/cru_save_gump.cpp
++++ b/engines/ultima/ultima8/gumps/cru_save_gump.cpp
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "ultima/ultima8/gumps/cru_save_gump.h"
++#include "ultima/ultima8/gumps/cru_panel_style.h"
+ 
+ #include "common/config-manager.h"
+ #include "common/savefile.h"
+@@ -43,18 +44,13 @@ namespace Ultima8 {
+ 
+ DEFINE_RUNTIME_CLASSTYPE_CODE(CruSaveGump)
+ 
++using namespace CruPanel;
++
+ // Same as in savegame.cpp: Ultima 8 saves start with this, then a version.
+ static const uint32 SAVEGAME_IDENT = MKTAG('V', 'M', 'U', '8');
+ 
+-// Fonts: green and yellow terminal fonts from the HUD, large orange titles.
+-static const int FONT_TEXT = 6;
+-static const int FONT_HILITE = 15;
+-static const int FONT_TITLE = 14;
+ 
+-static const int PANEL_W = 600;
+-static const int PANEL_H = 420;
+ static const int LIST_X = 24;
+-static const int LIST_Y = 64;
+ static const int LIST_W = 340;
+ static const int ROW_H = 28;
+ static const int NAV_Y = PANEL_H - 40;
+@@ -63,26 +59,6 @@ static const int THUMB_W = 192;
+ static const int THUMB_H = 144;
+ static const int MAX_DESC = 28;
+ 
+-static const uint32 COL_PANEL = TEX32_PACK_RGBA(6, 10, 22, 232);
+-static const uint32 COL_FRAME = TEX32_PACK_RGB(190, 24, 24);
+-static const uint32 COL_FRAME_DIM = TEX32_PACK_RGB(90, 14, 14);
+-static const uint32 COL_ROW = TEX32_PACK_RGBA(40, 160, 40, 70);
+-static const uint32 COL_ROW_LINE = TEX32_PACK_RGB(20, 70, 20);
+-static const uint32 COL_DIM = TEX32_PACK_RGBA(6, 10, 22, 150);
+-
+-static void drawText(RenderSurface *surf, int fontnum, const Common::String &text, int x, int y,
+-					 int width = 0, Font::TextAlign align = Font::TEXT_LEFT, uint32 blend = 0) {
+-	Font *font = FontManager::get_instance()->getGameFont(fontnum, true);
+-	if (!font || text.empty())
+-		return;
+-	unsigned int remaining;
+-	RenderedText *rt = font->renderText(text, remaining, width, 0, align);
+-	if (blend)
+-		rt->drawBlended(surf, x, y, blend);
+-	else
+-		rt->draw(surf, x, y);
+-	delete rt;
+-}
+ 
+ CruSaveGump::CruSaveGump(bool saveMode)
+ 	: ModalGump(0, 0, PANEL_W, PANEL_H, 0, FLAG_DONT_SAVE), _save(saveMode), _page(0),
+@@ -165,15 +141,9 @@ void CruSaveGump::loadThumbnail() {
+ }
+ 
+ void CruSaveGump::PaintThis(RenderSurface *surf, int32 lerp_factor, bool scaled) {
+-	const Common::Rect32 panel(0, 0, PANEL_W, PANEL_H);
+-	surf->fillBlended(COL_PANEL, panel);
+-	surf->frameRect32(COL_FRAME, panel);
+-	surf->frameRect32(COL_FRAME_DIM, Common::Rect32(3, 3, PANEL_W - 3, PANEL_H - 3));
+-
+-	drawText(surf, FONT_TITLE, _save ? "SAVE GAME" : "LOAD GAME", LIST_X, 18);
++	drawPanel(surf, _save ? "SAVE GAME" : "LOAD GAME");
+ 	drawText(surf, FONT_TEXT, Common::String::format("PAGE %d OF %d", _page + 1, NUM_PAGES),
+ 			 INFO_X, 26, PANEL_W - INFO_X - 24, Font::TEXT_RIGHT);
+-	surf->drawLine32(COL_FRAME_DIM, LIST_X, LIST_Y - 8, PANEL_W - 24, LIST_Y - 8);
+ 
+ 	// Slot list
+ 	for (int row = 0; row < SLOTS_PER_PAGE; row++) {
+-- 
+2.55.0.windows.5
+

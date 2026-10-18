@@ -1,0 +1,32 @@
+From 97ad154ad418d38ee279b11ea91a76b20b148d71 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 13:28:37 +1100
+Subject: [PATCH 31/32] ULTIMA8: Autotest teleport command for screenshots of
+ other levels
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/ultima8/misc/autotest.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/engines/ultima/ultima8/misc/autotest.cpp b/engines/ultima/ultima8/misc/autotest.cpp
+index 97b3cafd..46cbace5 100644
+--- a/engines/ultima/ultima8/misc/autotest.cpp
++++ b/engines/ultima/ultima8/misc/autotest.cpp
+@@ -326,6 +326,13 @@ void AutoTest::execute(const Common::String &line) {
+ 		delete stream;
+ 	} else if (cmd == "movie") {
+ 		MovieGump::CruMovieViewer(tok.nextToken(), 640, 480, nullptr, nullptr, 0);
++	} else if (cmd == "teleport") {
++		// teleport <map> <egg>: jump to a teleport egg (for screenshots of other levels)
++		MainActor *av = getMainActor();
++		const int map = atoi(tok.nextToken().c_str());
++		const int egg = atoi(tok.nextToken().c_str());
++		if (av)
++			av->teleport(map, egg);
+ 	} else if (cmd == "god") {
+ 		MainActor *av = getMainActor();
+ 		if (av)
+-- 
+2.55.0.windows.5
+

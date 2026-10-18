@@ -1,0 +1,78 @@
+From ed99be2c8045ba0bcb600c2532e986d9fb775d77 Mon Sep 17 00:00:00 2001
+From: Crusader Modern <crusader-modern@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 19:00:39 +1100
+Subject: [PATCH 12/32] ULTIMA8: Fix regressions in Crusader mouse fire and
+ movement feel
+
+- Block item drags for any left-button hold on the game world in fluid
+  mode, not only with the weapon drawn: the drag check runs on mouse
+  motion before the mover readies the weapon, so holstered click-and-aim
+  still paused the game.
+- Only face the cursor while moving when firing (or using the right
+  stick); always facing it read as sliding.
+- Smooth motion (interpolation) defaults to off: smooth positions with
+  30 fps animation frames look like sliding feet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engines/ultima/metaengine.cpp                             | 2 +-
+ engines/ultima/ultima8/kernel/mouse.cpp                   | 8 +++++---
+ .../ultima8/world/actors/cru_avatar_mover_process.cpp     | 7 ++++---
+ 3 files changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/engines/ultima/metaengine.cpp b/engines/ultima/metaengine.cpp
+index 11e48c81..84f86f11 100644
+--- a/engines/ultima/metaengine.cpp
++++ b/engines/ultima/metaengine.cpp
+@@ -189,7 +189,7 @@ static const ADExtraGuiOptionsMap optionsList[] = {
+ 			_s("Smooth motion"),
+ 			_s("Draw in-between positions so movement and scrolling look smooth on fast displays."),
+ 			"interpolate",
+-			true,
++			false,
+ 			0,
+ 			0
+ 		}
+diff --git a/engines/ultima/ultima8/kernel/mouse.cpp b/engines/ultima/ultima8/kernel/mouse.cpp
+index 94409b0e..98dde744 100644
+--- a/engines/ultima/ultima8/kernel/mouse.cpp
++++ b/engines/ultima/ultima8/kernel/mouse.cpp
+@@ -385,12 +385,14 @@ void Mouse::popMouseCursor() {
+ 
+ bool Mouse::isCombatFireClick(int startx, int starty) const {
+ 	// With Crusader's fluid movement, holding the left button on the game
+-	// world with a weapon drawn fires and aims. Moving the mouse must not
+-	// start dragging whatever is under the cursor, which pauses the game.
++	// world fires and aims (drawing the weapon if needed). Moving the mouse
++	// must not start dragging whatever is under the cursor, which pauses the
++	// game. This applies whether or not the weapon is drawn yet: the drag
++	// check runs on mouse motion, before the mover has readied the weapon.
+ 	if (!GAME_IS_CRUSADER || !ConfMan.hasKey("fluid_movement") || !ConfMan.getBool("fluid_movement"))
+ 		return false;
+ 	const MainActor *av = getMainActor();
+-	if (!av || !av->isInCombat())
++	if (!av || av->getMapNum() == 40) // no combat in the rebel base
+ 		return false;
+ 
+ 	Ultima8Engine *engine = Ultima8Engine::get_instance();
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+index c9993bfd..779a793a 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+@@ -1092,9 +1092,10 @@ bool CruAvatarMoverProcess::handleFluidMovement() {
+ 		avatar->getMapNum() != REBEL_BASE_MAP;
+ 	if (firing && !avatar->isInCombat())
+ 		avatar->setInCombat(0);
+-	// With an aim (weapon drawn and mouse in use, or the right stick), face
+-	// it and strafe; otherwise face the direction of travel.
+-	const bool strafing = haveAim;
++	// Face the direction of travel, except while firing with the mouse or
++	// aiming with the right stick: then face the aim and strafe. (Always
++	// facing the cursor while moving reads as sliding.)
++	const bool strafing = mouseFire || stickAim;
+ 	Direction facedir = strafing ? aimdir : dir;
+ 
+ 	// The locomotion animation sets the speed of travel.
+-- 
+2.55.0.windows.5
+
