@@ -1,0 +1,29 @@
+From 907a087775398008e4ae127cfc1b5e80125448d4 Mon Sep 17 00:00:00 2001
+From: McSchneidar <262792195+McSchneidar@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:07:36 +0100
+Subject: [PATCH 36/36] ULTIMA8: Initialise CruAvatarMoverProcess members in
+ declaration order
+
+Silences -Wreorder.
+---
+ .../ultima/ultima8/world/actors/cru_avatar_mover_process.cpp  | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+index 7ea74fb7..61944b72 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+@@ -48,8 +48,8 @@ static const int REBEL_BASE_MAP = 40;
+ 
+ CruAvatarMoverProcess::CruAvatarMoverProcess() : AvatarMoverProcess(),
+ _avatarAngle(-1), _SGA1Loaded(false), _nextFireTick(0), _lastNPCAlertTick(0),
+-_fluidMoving(false), _fluidAnim(Animation::stand), _fluidFrame(0), _fluidDist(0),
+-_mouseAimActive(false), _lastMouseX(-1), _lastMouseY(-1), _aimStickX(0), _aimStickY(0) {
++_fluidMoving(false), _mouseAimActive(false), _lastMouseX(-1), _lastMouseY(-1), _aimStickX(0), _aimStickY(0),
++_fluidAnim(Animation::stand), _fluidFrame(0), _fluidDist(0) {
+ }
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+

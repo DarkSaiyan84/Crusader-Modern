@@ -1,0 +1,69 @@
+From c88d68177f8b4d2dcee62eb8559db5056a0ead13 Mon Sep 17 00:00:00 2001
+From: McSchneidar <262792195+McSchneidar@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:07:26 +0100
+Subject: [PATCH 35/36] ULTIMA8: Bound the memory used by Crusader's HD art
+ caches
+
+Decoded HD frames were kept for good, and the table of colour-cycling
+pixels grew with every frame ever drawn. Drop the HD cache past 2 GB
+(background preloading now stops at 1.5 GB, below that) and start the
+colour-cycling table again past 8192 frames.
+---
+ engines/ultima/ultima8/gfx/hd_shape_cache.cpp | 11 ++++++++++-
+ engines/ultima/ultima8/gfx/render_surface.cpp |  4 ++++
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/engines/ultima/ultima8/gfx/hd_shape_cache.cpp b/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+index c47e84bb..8ec3e247 100644
+--- a/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
++++ b/engines/ultima/ultima8/gfx/hd_shape_cache.cpp
+@@ -36,7 +36,10 @@ HDShapeCache *HDShapeCache::_instance = nullptr;
+ 
+ // Background preloading stops once this much is decoded (frames needed on
+ // screen are still loaded). The full Crusader set is about 1.3 GB.
+-static const uint64 HD_PRELOAD_LIMIT = 3ULL * 1024 * 1024 * 1024;
++static const uint64 HD_PRELOAD_LIMIT = 1536ULL * 1024 * 1024;
++// Past this, everything decoded is dropped and loaded again as it's needed,
++// so a larger HD set can't use up all memory.
++static const uint64 HD_CACHE_LIMIT = 2048ULL * 1024 * 1024;
+ 
+ // Replacement art directories by shape archive and palette (the same shape
+ // drawn with a different palette needs its own HD version).
+@@ -167,6 +170,12 @@ const Graphics::Surface *HDShapeCache::getFrame(uint16 flexId, uint32 shapenum,
+ 	if (it != _loaded.end())
+ 		return it->_value;
+ 
++	if (_loadedBytes > HD_CACHE_LIMIT) {
++		debug(1, "HDShapeCache: over %u MB decoded, dropping the cache", (uint32)(HD_CACHE_LIMIT / (1024 * 1024)));
++		clear();
++		_priority.clear();
++	}
++
+ 	// First use of this shape: preload its other frames next, since an
+ 	// animation (firing, explosion...) will need them in the next moments.
+ 	ShapeFramesMap::iterator sf = _framesByShape.find(key >> 16);
+diff --git a/engines/ultima/ultima8/gfx/render_surface.cpp b/engines/ultima/ultima8/gfx/render_surface.cpp
+index 1c6e7828..cec509d7 100644
+--- a/engines/ultima/ultima8/gfx/render_surface.cpp
++++ b/engines/ultima/ultima8/gfx/render_surface.cpp
+@@ -980,6 +980,8 @@ struct CyclePixels {
+ };
+ typedef Common::HashMap<const ShapeFrame *, CyclePixels, ShapeFramePtrHash> CyclePixelMap;
+ static CyclePixelMap *_cyclePixels = nullptr;
++// One entry per frame drawn: start again once there are this many.
++static const uint CYCLE_PIXELS_LIMIT = 8192;
+ 
+ static const Common::Array<uint32> &getCyclePixels(const ShapeFrame *frame) {
+ 	if (!_cyclePixels)
+@@ -988,6 +990,8 @@ static const Common::Array<uint32> &getCyclePixels(const ShapeFrame *frame) {
+ 	CyclePixelMap::iterator it = _cyclePixels->find(frame);
+ 	if (it != _cyclePixels->end() && it->_value._srcPixels == src.getPixels())
+ 		return it->_value._pixels;
++	if (it == _cyclePixels->end() && _cyclePixels->size() >= CYCLE_PIXELS_LIMIT)
++		_cyclePixels->clear();
+ 
+ 	CyclePixels &entry = (*_cyclePixels)[frame];
+ 	entry._srcPixels = src.getPixels();
+-- 
+2.54.0 (Apple Git-157)
+
