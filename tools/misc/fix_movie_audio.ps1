@@ -1,9 +1,9 @@
 # Replace the audio of each upscaled movie with the audio read directly from its AVI
 # (tools\avi_audio.js), keeping the video stream as is. Fixes tracks ffmpeg decoded too long.
 param(
-    [string]$Movies = "E:\Ai Projects\Crusader 1\Media\Movies_AI_1080p",
-    [string]$Avis = "E:\Ai Projects\Crusader 1\Play\FLICS",
-    [string]$Temp = "E:\Ai Projects\Crusader 1\Media\_audiofix_tmp"
+    [Parameter(Mandatory)][string]$Movies,
+    [Parameter(Mandatory)][string]$Avis,
+    [string]$Temp = (Join-Path $env:TEMP "crusader_audiofix_tmp")
 )
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 New-Item -ItemType Directory -Force $Temp | Out-Null

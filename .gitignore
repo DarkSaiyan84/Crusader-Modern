@@ -6,3 +6,5 @@ Play/
 Media/
 work/
 *.zip
+/build/
+/release-out/

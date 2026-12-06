@@ -47,8 +47,8 @@ See [`tools/release/docs/README.txt`](tools/release/docs/README.txt) for the ful
 ## How it's built
 
 - **Engine:** a modified [ScummVM](https://www.scummvm.org) (its Ultima 8 / Crusader engine). The changes are in [`engine/patches`](engine/patches) as a patch series on top of ScummVM tag `v2026.4.0`; see [`engine/README.md`](engine/README.md) to build it.
-- **HD art:** [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (ncnn-vulkan) plus, for No Remorse, the OpenModelDB models *1x DitherDeleterV3 Smooth* (Mutin Choler, WTFPL) and *4x Lollypop* (LyonHrt, CC BY-NC-SA 4.0). The scripts in [`tools/hd`](tools/hd) rebuild everything from your own game files.
-- **Installer and launchers:** small Win32 programs in [`tools/installer`](tools/installer) and `tools/launcher-*`.
+- **HD art:** [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (ncnn-vulkan) plus, for No Remorse, the OpenModelDB models *1x DitherDeleterV3 Smooth* (Mutin Choler, WTFPL) and *4x Lollypop* (LyonHrt, CC BY-NC-SA 4.0). The scripts in [`tools/hd`](tools/hd) rebuild everything from your own game files (see [`tools/README.md`](tools/README.md)).
+- **Installer and launchers:** small Win32 programs in [`tools/installer`](tools/installer) and `tools/launcher-*`, built with `tools/build/build_win32.sh`.
 
 ## Licences
 

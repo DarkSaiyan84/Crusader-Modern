@@ -2,7 +2,8 @@
 # Build every No Remorse HD asset apart from the main sprites, the way No Regret's were made.
 # Run from Git Bash: bash tools/hd/hd_rest.sh
 set -e
-cd "/e/Ai Projects/Crusader 1"
+# Works in the repo root, with the game data in Play/ (Media/ and work/ are made there).
+cd "$(dirname "$0")/../.."
 T=tools/hd
 S=Play/STATIC
 W=work

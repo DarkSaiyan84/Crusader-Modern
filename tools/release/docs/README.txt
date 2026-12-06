@@ -73,7 +73,9 @@ Visuals
 Menus and saving
   * Crusader-style Save and Load screens: 100 slots over 10 pages, each with
     a picture and the date it was saved. Type a name and press Enter.
-  * Quick keys: F1 quick-saves, F5 saves, F7 loads.
+    Saving over an existing save asks first: press again to overwrite.
+  * Quick keys: F1 quick-saves (to slot 01), F5 saves, F7 loads. Slot 00
+    holds the autosave.
   * Crusader-style Options and Controls screens, instead of a generic PC
     settings window.
   * Settings marked * take effect the next time you start the game.

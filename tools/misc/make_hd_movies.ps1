@@ -1,8 +1,8 @@
 # Convert the AI-upscaled cutscenes into in-game HD movies (Theora + Vorbis, 960x720, 15 fps)
 # that the modified engine plays from flics_hd\ instead of flics\.
 param(
-    [string]$Src = "E:\Ai Projects\Crusader 1\Media\Movies_AI_1080p",
-    [string]$Out = "E:\Ai Projects\Crusader 1\Play\flics_hd"
+    [Parameter(Mandatory)][string]$Src,   # upscale_movies.ps1 output
+    [Parameter(Mandatory)][string]$Out    # <game folder>\flics_hd
 )
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 New-Item -ItemType Directory -Force $Out | Out-Null

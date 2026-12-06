@@ -1,17 +1,17 @@
-# Assemble the self-contained "Crusader Modern" folder:
+# Assemble a self-contained "Crusader Modern" folder for No Remorse (for testing without the installer):
 #   Crusader.exe   launcher
 #   engine\        our engine build (CrusaderEngine.exe) + DLLs + portable scummvm.ini (settings and saves stay here)
 #   game\          Crusader: No Remorse data, HD sprites (hdshapes\) and HD movies (flics_hd\)
 param(
-    [string]$Out = "E:\Ai Projects\Crusader 1\Crusader Modern",
-    [string]$Dist = "C:\dev\crusader-dist-remorse",
-    [string]$Game = "E:\Ai Projects\Crusader 1\Play"
+    [Parameter(Mandatory)][string]$Out,
+    [Parameter(Mandatory)][string]$Dist,   # tools/build/package.sh output
+    [Parameter(Mandatory)][string]$Game,   # working game folder (data + HD art)
+    [string]$Bin = (Join-Path $PSScriptRoot "..\..\build")   # tools/build/build_win32.sh output
 )
 $ErrorActionPreference = "Stop"
-if ($Out -notlike "E:\Ai Projects\Crusader 1\*") { throw "No Remorse package must stay inside 'Crusader 1'" }
-New-Item -ItemType Directory -Force $Out, "$Out\engine", "$Out\engine\Saves" | Out-Null
+New-Item -ItemType Directory -Force $Out, "$Out\engine" | Out-Null
 
-Copy-Item "E:\Ai Projects\Crusader 1\tools\launcher\Crusader.exe" $Out -Force
+Copy-Item (Join-Path $Bin "Crusader No Remorse.exe") "$Out\Crusader.exe" -Force
 
 # Engine: exe (renamed), DLLs, engine data and GUI themes only (no test files).
 Copy-Item "$Dist\scummvm.exe" "$Out\engine\CrusaderEngine.exe" -Force

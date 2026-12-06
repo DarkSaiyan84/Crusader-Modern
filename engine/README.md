@@ -17,7 +17,7 @@ pacman -S --needed mingw-w64-ucrt-x86_64-{toolchain,SDL2,freetype,libpng,libjpeg
 make -j$(nproc)
 ```
 
-`tools/build/package.sh` copies `scummvm.exe` and the DLLs it needs into a folder. `tools/release/make_release.ps1` then builds the release folders and zips (it renames the exe to `CrusaderEngine.exe`).
+`tools/build/package.sh` copies `scummvm.exe` and the DLLs it needs into a folder. `tools/release/make_release.ps1` then builds the release folders and zips (it renames the exe to `CrusaderEngine.exe`); see [`tools/README.md`](../tools/README.md) for the whole release build.
 
 ## What the patches change (all in `engines/ultima/ultima8` unless noted)
 

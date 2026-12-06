@@ -8,7 +8,8 @@
 #                join without visible seams and no texture is invented
 #   wall signs:  pixel-art scaler, so the lettering stays readable
 set -e
-cd "/e/Ai Projects/Crusader 1"
+# Works in the repo root, with the game data in Play/ (Media/ and work/ are made there).
+cd "$(dirname "$0")/../.."
 S="Play/STATIC/SHAPES.FLX Play/STATIC/GAMEPAL.PAL"
 node tools/hd/categorise_shapes.js Play/STATIC/SHAPES.FLX Play/STATIC/TYPEFLAG.DAT work/categories.json
 node tools/hd/make_hd_shapes.js $S Media/hdshapes_anime --no-cycle-skip --work work/hw_anime | tail -1
