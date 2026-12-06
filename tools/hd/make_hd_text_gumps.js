@@ -24,7 +24,8 @@ const shapes = opt("--shapes", "").split(",").filter(Boolean).map(Number);
 const textIdx = new Set(opt("--text", "").split(",").filter(Boolean).map(Number));
 const previewDir = opt("--preview", null);
 const workDir = opt("--work", path.join(outDir, "..", "_text_work"));
-const esrgan = "E:/Ai Projects/Crusader/tools/realesrgan/realesrgan-ncnn-vulkan.exe";
+// Real-ESRGAN ncnn-vulkan: on the PATH, or set REALESRGAN to the exe.
+const esrgan = process.env.REALESRGAN || "realesrgan-ncnn-vulkan";
 const PAD = 12;
 
 const flx = fs.readFileSync(flxPath);

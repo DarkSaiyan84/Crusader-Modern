@@ -34,7 +34,7 @@
 
 static wchar_t g_payload[MAX_PATH], g_gog[MAX_PATH], g_dest[MAX_PATH], g_selfExe[MAX_PATH];
 static wchar_t g_game[32], g_name[128], g_gogid[32], g_launcher[128], g_linkName[128];
-static BOOL g_quiet = FALSE, g_noShortcuts = FALSE;
+static BOOL g_quiet = FALSE, g_noShortcuts = FALSE, g_ok = FALSE;
 static HWND g_wnd, g_status, g_bar;
 static ULONGLONG g_total, g_done;
 static wchar_t g_error[1024];
@@ -50,6 +50,29 @@ static BOOL isDir(const wchar_t *p) {
 static BOOL isFile(const wchar_t *p) {
 	DWORD a = GetFileAttributesW(p);
 	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+/* "Crusader: No Remorse" -> "Crusader No Remorse" (no ':' allowed in file names) */
+static void safeName(const wchar_t *in, wchar_t *out, int size) {
+	int j = 0;
+	for (int i = 0; in[i] && j < size - 1; i++)
+		if (!wcschr(L":\\/*?\"<>|", in[i]))
+			out[j++] = in[i];
+	out[j] = 0;
+}
+static BOOL dirEmpty(const wchar_t *dir) {
+	wchar_t pat[MAX_PATH];
+	WIN32_FIND_DATAW fd;
+	BOOL empty = TRUE;
+	join(pat, dir, L"*");
+	HANDLE h = FindFirstFileW(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE)
+		return TRUE;
+	do {
+		if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L".."))
+			empty = FALSE;
+	} while (empty && FindNextFileW(h, &fd));
+	FindClose(h);
+	return empty;
 }
 static void message(const wchar_t *text, UINT icon) {
 	if (!g_quiet)
@@ -196,6 +219,7 @@ static BOOL isoWalk(DWORD lba, DWORD size, const wchar_t *dst, BOOL root, ULONGL
 	BYTE *data = (BYTE *)malloc(size);
 	if (!data || !isoRead(lba, data, size)) {
 		free(data);
+		swprintf(g_error, 1024, L"Could not read the GOG CD image (GAME.GOG).");
 		return FALSE;
 	}
 	BOOL ok = TRUE;
@@ -231,9 +255,10 @@ static BOOL isoWalk(DWORD lba, DWORD size, const wchar_t *dst, BOOL root, ULONGL
 		if (dst)
 			join(path, dst, wname);
 		if (flags & 2) {
-			if (dst && !makeDirs(path))
+			if (dst && !makeDirs(path)) {
+				swprintf(g_error, 1024, L"Could not create the folder:\n%ls", path);
 				ok = FALSE;
-			else
+			} else
 				ok = isoWalk(elba, esize, dst ? path : NULL, FALSE, bytes);
 		} else if (!dst) {
 			*bytes += esize;
@@ -280,10 +305,10 @@ static BOOL isoOpen(const wchar_t *file, DWORD *rootLba, DWORD *rootSize) {
 
 /* ---------- settings, shortcuts, uninstall entry ---------- */
 static BOOL writeIni(void) {
-	wchar_t path[MAX_PATH], saves[MAX_PATH];
+	/* No savepath: the engine runs portable (scummvm.ini next to it) and saves
+	 * to engine\Saved games, which the uninstaller knows about. */
+	wchar_t path[MAX_PATH];
 	join(path, g_dest, L"engine\\scummvm.ini");
-	join(saves, g_dest, L"engine\\Saves");
-	makeDirs(saves);
 	if (isFile(path))
 		return TRUE; /* reinstall over an existing install: keep the player's settings */
 	FILE *f = _wfopen(path, L"w");
@@ -318,12 +343,7 @@ static void makeShortcut(const wchar_t *lnk, const wchar_t *target, const wchar_
 
 static void shortcutPaths(wchar_t *desktop, wchar_t *startDir, wchar_t *startLnk) {
 	wchar_t base[MAX_PATH], name[128];
-	/* "Crusader: No Remorse" -> "Crusader No Remorse" (no ':' allowed in file names) */
-	int j = 0;
-	for (int i = 0; g_name[i] && j < 127; i++)
-		if (!wcschr(L":\\/*?\"<>|", g_name[i]))
-			name[j++] = g_name[i];
-	name[j] = 0;
+	safeName(g_name, name, 128);
 	wcscpy(g_linkName, name);
 	SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, base);
 	swprintf(desktop, MAX_PATH, L"%ls\\%ls.lnk", base, name);
@@ -385,11 +405,19 @@ static DWORD WINAPI installThread(LPVOID unused) {
 	g_total += treeSize(p);
 
 	/* 1. Cutscenes and CD-only data from GOG's CD image. */
-	if (haveIso) {
+	if (!makeDirs(game)) {
+		swprintf(g_error, 1024, L"Could not create the folder:\n%ls", game);
+		ok = FALSE;
+	} else if (haveIso) {
 		setStatus(L"Extracting the cutscenes from your GOG copy...", NULL);
-		ok = makeDirs(game) && isoWalk(rootLba, rootSize, game, TRUE, &isoBytes);
-		CloseHandle(g_iso);
+		g_error[0] = 0;
+		ok = isoWalk(rootLba, rootSize, game, TRUE, &isoBytes);
+	} else if (isFile(iso) && !isDir(flics)) {
+		swprintf(g_error, 1024, L"GAME.GOG in\n%ls\nis not a CD image this installer can read, so the cutscenes can't be extracted.", g_gog);
+		ok = FALSE;
 	}
+	if (haveIso)
+		CloseHandle(g_iso);
 	/* 2. The installed (patched) game data, copied over the CD's versions. */
 	for (int i = 0; ok && i < 5; i++) {
 		join(p, g_gog, gogDirs[i]);
@@ -445,7 +473,9 @@ static DWORD WINAPI installThread(LPVOID unused) {
 			CoUninitialize();
 		}
 	}
-	PostMessageW(g_wnd, WM_APP, ok, 0);
+	g_ok = ok;
+	if (g_wnd)
+		PostMessageW(g_wnd, WM_APP, ok, 0);
 	return 0;
 }
 
@@ -508,26 +538,55 @@ static int runWithWindow(HINSTANCE inst) {
 
 /* ---------- uninstall ---------- */
 static int uninstall(void) {
-	wchar_t dir[MAX_PATH], ini[MAX_PATH], msg[1024], saves[MAX_PATH];
+	wchar_t dir[MAX_PATH], ini[MAX_PATH], msg[1024], engineExe[MAX_PATH];
 	wcscpy(dir, g_selfExe);
 	PathRemoveFileSpecW(dir);
 	join(ini, dir, L"setup.ini");
+	join(engineExe, dir, L"engine\\CrusaderEngine.exe");
+	/* The whole folder gets deleted: only do that to a real install. */
+	if (!isFile(ini) || !isFile(engineExe)) {
+		swprintf(msg, 1024, L"%ls\ndoesn't look like a Crusader Modern install folder, so nothing was removed.", dir);
+		MessageBoxW(NULL, msg, APP_TITLE, MB_OK | MB_ICONERROR);
+		return 1;
+	}
 	GetPrivateProfileStringW(L"setup", L"game", L"", g_game, 32, ini);
 	GetPrivateProfileStringW(L"setup", L"name", L"Crusader", g_name, 128, ini);
-	join(saves, dir, L"engine\\Saves");
 	swprintf(msg, 1024, L"Remove Crusader Modern (%ls) from\n%ls ?\n\nYour GOG game is not touched.", g_name, dir);
 	if (MessageBoxW(NULL, msg, APP_TITLE, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
 		return 0;
-	BOOL keepSaves = FALSE;
-	if (isDir(saves)) {
-		swprintf(msg, 1024, L"Keep your saved games?\n\nYes: they are moved to\n%ls\\Crusader Modern saves (%ls)\nNo: they are deleted.", L"Documents", g_name);
-		keepSaves = MessageBoxW(NULL, msg, APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDYES;
-	}
-	if (keepSaves) {
-		wchar_t docs[MAX_PATH], target[MAX_PATH];
+
+	/* Saves: engine\Saved games (portable default), engine\Saves (older
+	 * installs) and a savepath set inside the install folder. */
+	wchar_t saveDirs[3][MAX_PATH], cfg[MAX_PATH], custom[MAX_PATH];
+	int nSaveDirs = 0;
+	join(saveDirs[nSaveDirs++], dir, L"engine\\Saved games");
+	join(saveDirs[nSaveDirs++], dir, L"engine\\Saves");
+	join(cfg, dir, L"engine\\scummvm.ini");
+	GetPrivateProfileStringW(L"scummvm", L"savepath", L"", custom, MAX_PATH, cfg);
+	if (custom[0] && !_wcsnicmp(custom, dir, wcslen(dir)) && _wcsicmp(custom, saveDirs[0]) && _wcsicmp(custom, saveDirs[1]))
+		wcscpy(saveDirs[nSaveDirs++], custom);
+	BOOL haveSaves = FALSE;
+	for (int i = 0; i < nSaveDirs; i++)
+		haveSaves |= isDir(saveDirs[i]) && treeSize(saveDirs[i]) > 0;
+
+	if (haveSaves) {
+		wchar_t docs[MAX_PATH], target[MAX_PATH], name[128];
+		safeName(g_name, name, 128);
 		SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, docs);
-		swprintf(target, MAX_PATH, L"%ls\\Crusader Modern saves (%ls)", docs, g_name);
-		copyTree(saves, target);
+		swprintf(target, MAX_PATH, L"%ls\\Crusader Modern saves (%ls)", docs, name);
+		swprintf(msg, 1024, L"Keep your saved games?\n\nYes: they are moved to\n%ls\nNo: they are deleted.", target);
+		const int r = MessageBoxW(NULL, msg, APP_TITLE, MB_YESNOCANCEL | MB_ICONQUESTION);
+		if (r == IDCANCEL)
+			return 0;
+		if (r == IDYES) {
+			for (int i = 0; i < nSaveDirs; i++) {
+				if (isDir(saveDirs[i]) && treeSize(saveDirs[i]) > 0 && !copyTree(saveDirs[i], target)) {
+					swprintf(msg, 1024, L"Your saved games could not be copied to\n%ls\n\n%ls\n\nNothing was removed.", target, g_error);
+					MessageBoxW(NULL, msg, APP_TITLE, MB_OK | MB_ICONERROR);
+					return 1;
+				}
+			}
+		}
 	}
 	wchar_t desk[MAX_PATH], sdir[MAX_PATH], slnk[MAX_PATH], key[256];
 	shortcutPaths(desk, sdir, slnk);
@@ -536,7 +595,8 @@ static int uninstall(void) {
 	RemoveDirectoryW(sdir); /* only if empty (the other game may still be installed) */
 	uninstallKey(key);
 	RegDeleteKeyW(HKEY_CURRENT_USER, key);
-	/* The folder holds this exe, so remove it once we've exited. */
+	MessageBoxW(NULL, L"Crusader Modern has been removed.", APP_TITLE, MB_OK | MB_ICONINFORMATION);
+	/* The folder holds this exe, so remove it once we've exited (right after this). */
 	wchar_t cmd[MAX_PATH * 3];
 	swprintf(cmd, MAX_PATH * 3, L"cmd.exe /c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"%ls\"", dir);
 	STARTUPINFOW si = { sizeof(si) };
@@ -548,7 +608,6 @@ static int uninstall(void) {
 		CloseHandle(pi.hThread);
 		CloseHandle(pi.hProcess);
 	}
-	MessageBoxW(NULL, L"Crusader Modern has been removed.", APP_TITLE, MB_OK | MB_ICONINFORMATION);
 	return 0;
 }
 
@@ -633,6 +692,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
 			}
 		}
 	}
+	/* Uninstalling deletes the whole install folder, so never install into
+	 * one that holds anything but an earlier install. */
+	{
+		wchar_t oldIni[MAX_PATH];
+		join(oldIni, g_dest, L"setup.ini");
+		if (isDir(g_dest) && !dirEmpty(g_dest) && !isFile(oldIni)) {
+			wchar_t text[600];
+			swprintf(text, 600, L"The install folder\n%ls\nalready contains other files. Please choose an empty folder.", g_dest);
+			message(text, MB_ICONERROR);
+			return 1;
+		}
+	}
 	if (!makeDirs(g_dest)) {
 		message(L"Could not create the install folder.", MB_ICONERROR);
 		return 1;
@@ -642,7 +713,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
 		g_wnd = NULL;
 		HANDLE t = CreateThread(NULL, 0, installThread, NULL, 0, NULL);
 		WaitForSingleObject(t, INFINITE);
-		return g_error[0] ? 1 : 0;
+		CloseHandle(t);
+		if (!g_ok)
+			message(g_error[0] ? g_error : L"Installation failed.", MB_ICONERROR);
+		return g_ok ? 0 : 1;
 	}
 	return runWithWindow(inst);
 }

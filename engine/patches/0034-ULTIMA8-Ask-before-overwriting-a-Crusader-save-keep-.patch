@@ -1,0 +1,171 @@
+From 73d6e48ec8eaf86c4f0b3e8c5725c9c95694178d Mon Sep 17 00:00:00 2001
+From: McSchneidar <262792195+McSchneidar@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:07:11 +0100
+Subject: [PATCH 34/36] ULTIMA8: Ask before overwriting a Crusader save, keep
+ slot 1 for quick-saves
+
+Saving over a used slot took a single click, or a single press of A on
+a controller. Now the first press only asks (in the hint line) and a
+second one saves; a double click doesn't count as both. Typing a name
+starts from the old one.
+
+F1 quick-saves to slot 1, which the save screen offered as an ordinary
+slot, so a quick-save could replace a save made there. Slot 1 is now
+shown as the quick-save slot and, like the autosave slot, can't be saved
+to from the screen (both can still be loaded).
+---
+ .../ultima/ultima8/gumps/cru_save_gump.cpp    | 39 +++++++++++++++----
+ engines/ultima/ultima8/gumps/cru_save_gump.h  |  5 ++-
+ engines/ultima/ultima8/ultima8.cpp            |  2 +-
+ 3 files changed, 37 insertions(+), 9 deletions(-)
+
+diff --git a/engines/ultima/ultima8/gumps/cru_save_gump.cpp b/engines/ultima/ultima8/gumps/cru_save_gump.cpp
+index 8106130b..90810b02 100644
+--- a/engines/ultima/ultima8/gumps/cru_save_gump.cpp
++++ b/engines/ultima/ultima8/gumps/cru_save_gump.cpp
+@@ -62,7 +62,7 @@ static const int MAX_DESC = 28;
+ 
+ CruSaveGump::CruSaveGump(bool saveMode)
+ 	: ModalGump(0, 0, PANEL_W, PANEL_H, 0, FLAG_DONT_SAVE), _save(saveMode), _page(0),
+-	  _selected(-1), _thumbSlot(-1), _editor(nullptr) {
++	  _selected(-1), _confirmRow(-1), _thumbSlot(-1), _editor(nullptr) {
+ 	Mouse::get_instance()->pushMouseCursor(Mouse::MOUSE_HAND);
+ }
+ 
+@@ -89,6 +89,7 @@ void CruSaveGump::loadPage(int page) {
+ 	stopEdit();
+ 	_page = page;
+ 	_selected = -1;
++	_confirmRow = -1;
+ 	_thumb.free();
+ 	_thumbSlot = -1;
+ 
+@@ -163,6 +164,8 @@ void CruSaveGump::PaintThis(RenderSurface *surf, int32 lerp_factor, bool scaled)
+ 			drawText(surf, font, info.description, LIST_X + 36, y, LIST_W - 40);
+ 		else if (slot == 0)
+ 			drawText(surf, font, "AUTOSAVE", LIST_X + 36, y, 0, Font::TEXT_LEFT, COL_DIM);
++		else if (slot == QUICKSAVE_SLOT)
++			drawText(surf, font, "QUICKSAVE (F1)", LIST_X + 36, y, 0, Font::TEXT_LEFT, COL_DIM);
+ 		else
+ 			drawText(surf, font, _save ? "EMPTY SLOT" : "--", LIST_X + 36, y, 0, Font::TEXT_LEFT, COL_DIM);
+ 	}
+@@ -197,8 +200,11 @@ void CruSaveGump::PaintThis(RenderSurface *surf, int32 lerp_factor, bool scaled)
+ 	}
+ 	surf->frameRect32(COL_FRAME_DIM, thumbRect);
+ 
++	const bool pad = Ultima8Engine::get_instance()->isControllerActive();
+ 	const char *hint = _editor ? "TYPE A NAME  -  ENTER TO SAVE  -  ESC TO CANCEL"
+-		: Ultima8Engine::get_instance()->isControllerActive()
++		: (_confirmRow >= 0 && _confirmRow == _selected)
++			? (pad ? "OVERWRITE THIS SAVE?  PRESS A AGAIN" : "OVERWRITE THIS SAVE?  CLICK OR PRESS ENTER AGAIN")
++		: pad
+ 			? (_save ? "A SAVE  -  B BACK  -  LB RB PAGE" : "A LOAD  -  B BACK  -  LB RB PAGE")
+ 			: (_save ? "CLICK A SLOT TO SAVE" : "CLICK A SAVE TO LOAD");
+ 	drawText(surf, FONT_TEXT, hint, INFO_X, NAV_Y - 54, THUMB_W, Font::TEXT_LEFT, COL_DIM);
+@@ -256,10 +262,20 @@ void CruSaveGump::onMouseClick(int button, int32 mx, int32 my) {
+ }
+ 
+ void CruSaveGump::onMouseDouble(int button, int32 mx, int32 my) {
++	// A double click must not confirm overwriting a save on its own.
++	if (_save) {
++		int32 gx = mx, gy = my;
++		ParentToGump(gx, gy);
++		const int hit = hitTest(gx, gy);
++		if (hit >= 0 && hit < SLOTS_PER_PAGE)
++			return;
++	}
+ 	onMouseClick(button, mx, my);
+ }
+ 
+ void CruSaveGump::select(int row) {
++	if (row != _selected)
++		_confirmRow = -1;
+ 	_selected = row;
+ }
+ 
+@@ -278,14 +294,22 @@ void CruSaveGump::activate(int row) {
+ 	Ultima8Engine *engine = Ultima8Engine::get_instance();
+ 
+ 	if (_save) {
+-		if (slot == 0)
+-			return; // reserved for autosaves
++		if (slot == 0 || slot == QUICKSAVE_SLOT) {
++			// reserved for autosaves and quick-saves
++			Mouse::get_instance()->flashCrossCursor();
++			return;
++		}
++		if (_slots[row].used && _confirmRow != row) {
++			_confirmRow = row; // the hint asks for a second press
++			return;
++		}
++		_confirmRow = -1;
+ 		if (engine->isControllerActive()) {
+ 			// No keyboard to type a name: keep the old one, or number it.
+ 			saveNow(_slots[row].used ? _slots[row].description : Common::String::format("SAVE %02d", slot));
+ 			return;
+ 		}
+-		startEdit(row);
++		startEdit(row, _slots[row].used ? _slots[row].description : Common::String());
+ 		return;
+ 	}
+ 
+@@ -298,10 +322,11 @@ void CruSaveGump::activate(int row) {
+ 	}
+ }
+ 
+-void CruSaveGump::startEdit(int row) {
++void CruSaveGump::startEdit(int row, const Common::String &name) {
+ 	stopEdit();
+ 	const int y = LIST_Y + row * ROW_H;
+-	_editor = new EditWidget(LIST_X + 36, y, Common::String(), true, FONT_HILITE, LIST_W - 44, ROW_H - 6, MAX_DESC);
++	_editor = new EditWidget(LIST_X + 36, y, Common::String(name.c_str(), MIN<uint>(name.size(), MAX_DESC)), true,
++							 FONT_HILITE, LIST_W - 44, ROW_H - 6, MAX_DESC);
+ 	_editor->InitGump(this, true);
+ 	_editor->MakeFocus();
+ }
+diff --git a/engines/ultima/ultima8/gumps/cru_save_gump.h b/engines/ultima/ultima8/gumps/cru_save_gump.h
+index dc81353f..796c23e9 100644
+--- a/engines/ultima/ultima8/gumps/cru_save_gump.h
++++ b/engines/ultima/ultima8/gumps/cru_save_gump.h
+@@ -61,6 +61,8 @@ public:
+ 
+ 	static const int SLOTS_PER_PAGE = 10;
+ 	static const int NUM_PAGES = 10;
++	//! Slot 0 holds autosaves; F1 quick-saves to this one.
++	static const int QUICKSAVE_SLOT = 1;
+ 
+ private:
+ 	struct SlotInfo {
+@@ -73,6 +75,7 @@ private:
+ 	bool _save;
+ 	int _page;
+ 	int _selected; //!< row on the page, -1 for none
++	int _confirmRow; //!< row waiting for a second press to overwrite its save, -1 for none
+ 	SlotInfo _slots[SLOTS_PER_PAGE];
+ 	Graphics::ManagedSurface _thumb;
+ 	int _thumbSlot;
+@@ -86,7 +89,7 @@ private:
+ 	int hitTest(int32 mx, int32 my) const;
+ 	void select(int row);
+ 	void activate(int row);
+-	void startEdit(int row);
++	void startEdit(int row, const Common::String &name);
+ 	void stopEdit();
+ 	void saveNow(const Common::String &name);
+ 	void changePage(int delta);
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index ddd4c8be..b58b02cb 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -1125,7 +1125,7 @@ void Ultima8Engine::handleActionDown(KeybindingAction action) {
+ 	switch (action) {
+ 	case ACTION_QUICKSAVE:
+ 		if (canSaveGameStateCurrently()) {
+-			Common::Error result = saveGameState(1, "QuickSave");
++			Common::Error result = saveGameState(CruSaveGump::QUICKSAVE_SLOT, "QuickSave");
+ 			if (result.getCode() != Common::kNoError) {
+ 				GUIErrorMessageFormat("Saving game failed: %s\n", result.getDesc().c_str());
+ 			}
+-- 
+2.54.0 (Apple Git-157)
+

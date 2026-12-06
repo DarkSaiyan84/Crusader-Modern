@@ -1,6 +1,7 @@
 #!/bin/bash
 # Sprite look experiments: de-dither strength x AI model (output in Media/hdshapes_v*).
-cd "/e/Ai Projects/Crusader 1"
+# Works in the repo root, with the game data in Play/ (Media/ and work/ are made there).
+cd "$(dirname "$0")/../.."
 run() {
 	echo "== $1: $2"
 	node tools/hd/make_hd_shapes.js Play/STATIC/SHAPES.FLX Play/STATIC/GAMEPAL.PAL Media/hdshapes_$1 --no-cycle-skip --work work/hw_$1 $2 | tail -1

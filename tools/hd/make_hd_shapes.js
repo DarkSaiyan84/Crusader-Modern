@@ -37,7 +37,8 @@ const modelsDir = opt("--models", ""); // folder with extra ncnn models (e.g. to
 const dedither = Number(opt("--dedither", "0")); // colour threshold, 0 = off
 const dedPasses = Number(opt("--dedither-passes", "1"));
 const workDir = opt("--work", path.join(outDir, "..", "_hd_work"));
-const esrgan = "E:/Ai Projects/Crusader/tools/realesrgan/realesrgan-ncnn-vulkan.exe";
+// Real-ESRGAN ncnn-vulkan: on the PATH, or set REALESRGAN to the exe.
+const esrgan = process.env.REALESRGAN || "realesrgan-ncnn-vulkan";
 const BATCH_FRAMES = 1500;
 const PAD = 12;          // gap around each frame in an atlas sheet (original pixels)
 const ATLAS_SIZE = 1024; // atlas sheet size (original pixels)

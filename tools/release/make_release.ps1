@@ -2,21 +2,28 @@
 #   Install Crusader Modern.exe
 #   files\setup.ini, files\engine\, files\launcher\, files\hd\, files\docs\
 # No game data from GOG is included: the installer takes that from the player's own copy.
+#
+#   -Engine     the packaged engine (tools/build/package.sh output; serves both games)
+#   -Bin        the installer and launchers (tools/build/build_win32.sh output)
+#   -RemorsePlay / -RegretPlay   working game folders holding each game's HD art
+#                                (hdshapes, hdgumps*, hdmouse, hdfonts, flics_hd)
 param(
-    [string]$Out = "E:\Ai Projects\Crusader Modern Release",
-    [string]$Engine = "C:\dev\crusader-dist-remorse",   # crusader-release build (serves both games)
+    [Parameter(Mandatory)][string]$Engine,
+    [Parameter(Mandatory)][string]$RemorsePlay,
+    [Parameter(Mandatory)][string]$RegretPlay,
+    [string]$Bin = (Join-Path $PSScriptRoot "..\..\build"),
+    [string]$Out = (Join-Path $PSScriptRoot "..\..\release-out"),
     [string]$Version = "1.0",
     [switch]$NoZip
 )
 $ErrorActionPreference = "Stop"
-$R = "E:\Ai Projects\Crusader 1"
+$Docs = Join-Path $PSScriptRoot "docs"
 $games = @(
-    @{ id = "remorse"; name = "Crusader: No Remorse"; short = "No Remorse"; gogid = "1207658933"
-       launcher = "$R\tools\launcher\Crusader.exe"; play = "$R\Play" },
-    @{ id = "regret";  name = "Crusader: No Regret";  short = "No Regret";  gogid = "1207658982"
-       launcher = "E:\Ai Projects\Crusader\tools\launcher\Crusader.exe"; play = "E:\Ai Projects\Crusader\Play" }
+    @{ id = "remorse"; name = "Crusader: No Remorse"; short = "No Remorse"; gogid = "1207658933"; play = $RemorsePlay },
+    @{ id = "regret";  name = "Crusader: No Regret";  short = "No Regret";  gogid = "1207658982"; play = $RegretPlay }
 )
 New-Item -ItemType Directory -Force $Out | Out-Null
+$Out = (Resolve-Path $Out).Path
 
 function Mirror($src, $dst) {
     robocopy $src $dst /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
@@ -29,7 +36,7 @@ foreach ($g in $games) {
     "== $($g.name) -> $dir"
     New-Item -ItemType Directory -Force "$files\engine", "$files\launcher", "$files\hd", "$files\docs" | Out-Null
 
-    Copy-Item "$R\tools\installer\Install Crusader Modern.exe" $dir -Force
+    Copy-Item (Join-Path $Bin "Install Crusader Modern.exe") $dir -Force
     @"
 [setup]
 game=$($g.id)
@@ -46,7 +53,7 @@ version=$Version
         ForEach-Object { Copy-Item $_.FullName "$files\engine" }
 
     Get-ChildItem "$files\launcher" | Remove-Item -Force
-    Copy-Item $g.launcher "$files\launcher\Crusader $($g.short).exe"
+    Copy-Item (Join-Path $Bin "Crusader $($g.short).exe") "$files\launcher\Crusader $($g.short).exe"
 
     # HD pack: the HD art folders and HD cutscenes from the working game folder.
     foreach ($d in "hdshapes", "hdgumps", "hdgumps_misc", "hdgumps_diff", "hdmouse", "hdfonts", "flics_hd") {
@@ -54,8 +61,8 @@ version=$Version
     }
 
     # Docs: the player's guide (top level, and installed with the game) and licences.
-    Mirror "$R\tools\release\docs" "$files\docs"
-    Copy-Item "$R\tools\release\docs\README.txt" "$dir\README.txt" -Force
+    Mirror $Docs "$files\docs"
+    Copy-Item "$Docs\README.txt" "$dir\README.txt" -Force
 
     $mb = (Get-ChildItem $dir -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
     "   {0:N0} MB" -f $mb

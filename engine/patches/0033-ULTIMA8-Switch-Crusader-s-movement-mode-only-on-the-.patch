@@ -1,0 +1,126 @@
+From eda3a5c27b9169b595e7e5d68981b85640c89f6b Mon Sep 17 00:00:00 2001
+From: McSchneidar <262792195+McSchneidar@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:06:36 +0100
+Subject: [PATCH 33/36] ULTIMA8: Switch Crusader's movement mode only on the
+ next start
+
+The key layout for modern movement is set up when the game starts, but
+the mover, the mouse and the reticle read "fluid_movement" every tick,
+so changing it in the options mixed modern movement with the classic
+keys (or the other way round) until the next start. A missing key also
+meant modern keys but classic movement. Read it once at startup, with
+the same default as the key layout and the options screen.
+---
+ engines/ultima/ultima8/kernel/mouse.cpp                     | 2 +-
+ engines/ultima/ultima8/ultima8.cpp                          | 6 +++++-
+ engines/ultima/ultima8/ultima8.h                            | 6 ++++++
+ .../ultima8/world/actors/cru_avatar_mover_process.cpp       | 3 +--
+ engines/ultima/ultima8/world/target_reticle_process.cpp     | 3 +--
+ 5 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/engines/ultima/ultima8/kernel/mouse.cpp b/engines/ultima/ultima8/kernel/mouse.cpp
+index ffcdcd68..3edfda8e 100644
+--- a/engines/ultima/ultima8/kernel/mouse.cpp
++++ b/engines/ultima/ultima8/kernel/mouse.cpp
+@@ -391,7 +391,7 @@ bool Mouse::isCombatFireClick(int startx, int starty) const {
+ 	// must not start dragging whatever is under the cursor, which pauses the
+ 	// game. This applies whether or not the weapon is drawn yet: the drag
+ 	// check runs on mouse motion, before the mover has readied the weapon.
+-	if (!GAME_IS_CRUSADER || !ConfMan.hasKey("fluid_movement") || !ConfMan.getBool("fluid_movement"))
++	if (!Ultima8Engine::get_instance()->isFluidMovementEnabled())
+ 		return false;
+ 	const MainActor *av = getMainActor();
+ 	if (!av || av->getMapNum() == 40) // no combat in the rebel base
+diff --git a/engines/ultima/ultima8/ultima8.cpp b/engines/ultima/ultima8/ultima8.cpp
+index 6f665ce1..ddd4c8be 100644
+--- a/engines/ultima/ultima8/ultima8.cpp
++++ b/engines/ultima/ultima8/ultima8.cpp
+@@ -137,7 +137,7 @@ Ultima8Engine *Ultima8Engine::_instance = nullptr;
+ 
+ Ultima8Engine::Ultima8Engine(OSystem *syst, const Ultima::UltimaGameDescription *gameDesc) :
+ 		Engine(syst), _gameDescription(gameDesc), _randomSource("Ultima8"),
+-		_isRunning(false), _autoTest(nullptr), _renderScale(1), _gameInfo(nullptr),
++		_isRunning(false), _autoTest(nullptr), _renderScale(1), _fluidMovement(false), _gameInfo(nullptr),
+ 		_configFileMan(nullptr), _saveCount(0), _game(nullptr), _lastError(Common::kNoError),
+ 		_kernel(nullptr), _objectManager(nullptr), _mouse(nullptr), _ucMachine(nullptr),
+ 		_screen(nullptr), _fontManager(nullptr), _paletteManager(nullptr), _gameData(nullptr),
+@@ -593,6 +593,10 @@ Common::Error Ultima8Engine::startupGame() {
+ 	if (GAME_IS_CRUSADER && ConfMan.hasKey("hd_scale"))
+ 		_renderScale = CLIP(ConfMan.getInt("hd_scale"), 1, 4);
+ 
++	// Read once, like the key layout that goes with it (MetaEngine::initKeymaps),
++	// so changing it in the options takes effect on the next start for both.
++	_fluidMovement = GAME_IS_CRUSADER && (!ConfMan.hasKey("fluid_movement") || ConfMan.getBool("fluid_movement"));
++
+ 	// The Crusader builds present as the game itself: no ScummVM logo splash
+ 	// when the screen is first set up (engines/engine.cpp's splash flag).
+ 	if (GAME_IS_CRUSADER)
+diff --git a/engines/ultima/ultima8/ultima8.h b/engines/ultima/ultima8/ultima8.h
+index f11ef1f9..cd76eaed 100644
+--- a/engines/ultima/ultima8/ultima8.h
++++ b/engines/ultima/ultima8/ultima8.h
+@@ -70,6 +70,7 @@ private:
+ 	bool _isRunning;
+ 	AutoTest *_autoTest;
+ 	int _renderScale;
++	bool _fluidMovement;
+ 	GameInfo *_gameInfo;
+ 	const UltimaGameDescription *_gameDescription;
+ 
+@@ -203,6 +204,11 @@ public:
+ 		return _renderScale;
+ 	}
+ 
++	//! Crusader's modern movement and aiming ("fluid_movement"), as at game start
++	bool isFluidMovementEnabled() const {
++		return _fluidMovement;
++	}
++
+ 	Graphics::Screen *getScreen() const;
+ 
+ 	Common::Error runGame();
+diff --git a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+index 779a793a..7ea74fb7 100644
+--- a/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
++++ b/engines/ultima/ultima8/world/actors/cru_avatar_mover_process.cpp
+@@ -38,7 +38,6 @@
+ #include "ultima/ultima8/gumps/game_map_gump.h"
+ #include "ultima/ultima8/kernel/mouse.h"
+ #include "ultima/ultima8/ultima8.h"
+-#include "common/config-manager.h"
+ 
+ namespace Ultima {
+ namespace Ultima8 {
+@@ -976,7 +975,7 @@ void CruAvatarMoverProcess::stopFluidMovement(Actor *avatar) {
+ }
+ 
+ bool CruAvatarMoverProcess::handleFluidMovement() {
+-	if (!ConfMan.hasKey("fluid_movement") || !ConfMan.getBool("fluid_movement"))
++	if (!Ultima8Engine::get_instance()->isFluidMovementEnabled())
+ 		return false;
+ 
+ 	Actor *avatar = getControlledActor();
+diff --git a/engines/ultima/ultima8/world/target_reticle_process.cpp b/engines/ultima/ultima8/world/target_reticle_process.cpp
+index 298afe21..921fa829 100644
+--- a/engines/ultima/ultima8/world/target_reticle_process.cpp
++++ b/engines/ultima/ultima8/world/target_reticle_process.cpp
+@@ -34,7 +34,6 @@
+ #include "ultima/ultima8/world/actors/cru_avatar_mover_process.h"
+ #include "ultima/ultima8/gumps/game_map_gump.h"
+ #include "ultima/ultima8/kernel/mouse.h"
+-#include "common/config-manager.h"
+ 
+ namespace Ultima {
+ namespace Ultima8 {
+@@ -53,7 +52,7 @@ TargetReticleProcess::TargetReticleProcess() : Process(), _reticleEnabled(true),
+ }
+ 
+ bool TargetReticleProcess::isMouseAiming() const {
+-	if (!GAME_IS_CRUSADER || !ConfMan.hasKey("fluid_movement") || !ConfMan.getBool("fluid_movement"))
++	if (!Ultima8Engine::get_instance()->isFluidMovementEnabled())
+ 		return false;
+ 	const CruAvatarMoverProcess *mover = dynamic_cast<CruAvatarMoverProcess *>(Ultima8Engine::get_instance()->getAvatarMoverProcess());
+ 	return mover && mover->isMouseAimActive();
+-- 
+2.54.0 (Apple Git-157)
+

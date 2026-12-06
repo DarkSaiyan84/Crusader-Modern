@@ -1,12 +1,13 @@
 # AI-upscale every Crusader: No Remorse cutscene: clean frames (from the engine's decoder) -> Real-ESRGAN 4x -> MP4 at 6x the original size with original audio.
 param(
-    [string]$Frames = "E:\Ai Projects\Crusader 1\Media\movie_frames",
-    [string]$Avis = "E:\Ai Projects\Crusader 1\Play\FLICS",
-    [string]$Out = "E:\Ai Projects\Crusader 1\Media\Movies_AI_1080p",
-    [string]$Temp = "E:\Ai Projects\Crusader 1\Media\_upscale_tmp"
+    [Parameter(Mandatory)][string]$Frames,   # cru_dump_movies output
+    [Parameter(Mandatory)][string]$Avis,     # the game's FLICS folder
+    [Parameter(Mandatory)][string]$Out,
+    [string]$Temp = (Join-Path $env:TEMP "crusader_upscale_tmp"),
+    [string]$Esrgan = $(if ($env:REALESRGAN) { $env:REALESRGAN } else { "realesrgan-ncnn-vulkan.exe" })
 )
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
-$esrgan = "E:\Ai Projects\Crusader\tools\realesrgan\realesrgan-ncnn-vulkan.exe"
+$esrgan = $Esrgan
 New-Item -ItemType Directory -Force $Out | Out-Null
 # T01 (the Origin logo intro) stays original.
 $movies = Get-ChildItem $Frames -Directory | Where-Object { $_.Name -ne "T01" }
